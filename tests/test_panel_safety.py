@@ -10,7 +10,9 @@ class PanelSafetyTests(unittest.TestCase):
         source = PANEL_PATH.read_text(encoding="utf-8")
 
         self.assertNotIn('QPushButton("Execute")', source)
+        self.assertIn('QPushButton("Repair")', source)
         self.assertNotIn("dry_run=False", source)
+        self.assertEqual(source.count("self._schedule_check"), 1)
         for mutation_call in (
             "createNode(",
             "destroy(",

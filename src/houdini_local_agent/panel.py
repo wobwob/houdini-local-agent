@@ -41,6 +41,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._network_manager = QtNetwork.QNetworkAccessManager(self)
         self._health_reply: QtNetwork.QNetworkReply | None = None
         self._generate_reply: QtNetwork.QNetworkReply | None = None
+        self._repair_reply: QtNetwork.QNetworkReply | None = None
         self._check_lifecycle = CheckLifecycle()
         self._build_ui()
         self._check_health()
@@ -82,8 +83,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         request_layout.addLayout(request_buttons)
         layout.addWidget(request_group)
 
-        patch_group = QtWidgets.QGroupBox("Generated PATCH")
-        patch_layout = QtWidgets.QVBoxLayout(patch_group)
+        self.patch_group = QtWidgets.QGroupBox("Generated PATCH")
+        patch_layout = QtWidgets.QVBoxLayout(self.patch_group)
         self.patch_output = QtWidgets.QPlainTextEdit()
         self.patch_output.setReadOnly(True)
         self.patch_output.setMinimumHeight(240)
@@ -93,7 +94,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
         )
         patch_layout.addWidget(self.patch_output)
-        layout.addWidget(patch_group, 1)
+        layout.addWidget(self.patch_group, 1)
 
         validation_group = QtWidgets.QGroupBox("Local Validation")
         validation_layout = QtWidgets.QVBoxLayout(validation_group)
@@ -107,6 +108,9 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.check_button = QtWidgets.QPushButton("Check")
         self.check_button.setEnabled(False)
         check_buttons.addWidget(self.check_button)
+        self.repair_button = QtWidgets.QPushButton("Repair")
+        self.repair_button.setEnabled(False)
+        check_buttons.addWidget(self.repair_button)
         validation_layout.addLayout(check_buttons)
         layout.addWidget(validation_group)
 
@@ -121,6 +125,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
 
         self.generate_button.clicked.connect(self._generate)
         self.check_button.clicked.connect(self._schedule_check)
+        self.repair_button.clicked.connect(self._repair)
 
     def _check_health(self) -> None:
         request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/health" % LOCAL_AGENT_URL))
@@ -144,7 +149,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             reply.deleteLater()
 
     def _generate(self) -> None:
-        if self._generate_reply is not None:
+        if self._generate_reply is not None or self._repair_reply is not None:
             return
         request_text = self.request_editor.toPlainText().strip()
         if not request_text:
@@ -152,6 +157,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             return
 
         self._check_lifecycle.begin_generation()
+        self.patch_group.setTitle("Generated PATCH")
         self.patch_output.clear()
         self._set_local_validation("Waiting for structured Local Agent response…")
         self._render_check_lifecycle()
@@ -174,7 +180,9 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._generate_reply = reply
         self._set_generate_busy(True, "Generating PATCH from the local Qwen model…")
         reply.finished.connect(
-            lambda: self._handle_generate_reply(reply, generated_context)
+            lambda: self._handle_generate_reply(
+                reply, generated_context, context, request_text
+            )
         )
 
     def _capture_generated_patch_context(self) -> GeneratedPatchContext:
@@ -212,7 +220,11 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         )
 
     def _handle_generate_reply(
-        self, reply: QtNetwork.QNetworkReply, generated_context: GeneratedPatchContext
+        self,
+        reply: QtNetwork.QNetworkReply,
+        generated_context: GeneratedPatchContext,
+        original_context: str,
+        original_request: str,
     ) -> None:
         try:
             if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
@@ -229,7 +241,12 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             display = build_generation_display(_json_reply(reply))
             self.patch_output.setPlainText(display.patch_text)
             self._set_local_validation(display.status_text)
-            self._check_lifecycle.record_generated_patch(display.patch, generated_context)
+            self._check_lifecycle.record_generated_patch(
+                display.patch,
+                generated_context,
+                original_context=original_context,
+                original_request=original_request,
+            )
             self._render_check_lifecycle()
         except (ValueError, json.JSONDecodeError) as error:
             self._set_local_validation("Could not display the Local Agent response: %s" % error)
@@ -265,8 +282,9 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 patch=patch,
                 execute_operations=execute_operations,
             )
+            display = build_houdini_check_display(result)
             self._check_lifecycle.record_check_result(
-                build_houdini_check_display(result).status_text
+                display.status_text, passed=display.passed
             )
         except HoudiniContextChangedError as error:
             self._check_lifecycle.invalidate_for_context_change(str(error))
@@ -278,19 +296,115 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             self._set_check_busy(False)
             self._render_check_lifecycle()
 
+    def _repair(self) -> None:
+        """Request one user-initiated repair without triggering another Check."""
+        if self._generate_reply is not None or self._repair_reply is not None:
+            return
+        if not self._check_lifecycle.can_repair:
+            return
+        try:
+            self._require_main_thread()
+            generated_context = self._check_lifecycle.generated_context
+            if generated_context is None:
+                return
+            resolve_guarded_execution_root(
+                generated_context,
+                inspect_current_context=self._classic_current_context_inspector(),
+                resolve_node=hou.node,
+            )
+            attempt = self._check_lifecycle.begin_repair()
+            payload = json.dumps(
+                {
+                    "context": self._check_lifecycle.original_context,
+                    "request": self._check_lifecycle.original_request,
+                    "patch": self._check_lifecycle.patch,
+                    "check_error": self._check_lifecycle.latest_check_error,
+                }
+            ).encode("utf-8")
+        except HoudiniContextChangedError as error:
+            self._check_lifecycle.invalidate_for_context_change(str(error))
+            self._render_check_lifecycle()
+            return
+        except Exception as error:
+            self._set_local_validation("Repair could not start: %s" % error)
+            return
+
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/repair" % LOCAL_AGENT_URL))
+        request.setHeader(
+            QtNetwork.QNetworkRequest.KnownHeaders.ContentTypeHeader,
+            "application/json",
+        )
+        reply = self._network_manager.post(request, payload)
+        self._repair_reply = reply
+        self._set_repair_busy(True, "Repairing PATCH with real Houdini preflight feedback…")
+        reply.finished.connect(lambda: self._handle_repair_reply(reply, attempt))
+
+    def _handle_repair_reply(self, reply: QtNetwork.QNetworkReply, attempt: int) -> None:
+        try:
+            if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
+                self._set_local_validation(
+                    "Repair request failed.\n%s\n%s"
+                    % (service_unavailable_message(), reply.errorString())
+                )
+                self.agent_status_label.setText("○ Local Agent unavailable")
+                return
+            status = _http_status(reply)
+            if status != 200:
+                self._set_local_validation(
+                    "Repair request failed.\n%s" % _http_error_message(status, _reply_text(reply))
+                )
+                return
+
+            display = build_generation_display(_json_reply(reply))
+            self.patch_output.setPlainText(display.patch_text)
+            self.patch_group.setTitle("Repaired PATCH — attempt %d" % attempt)
+            self._set_local_validation(display.status_text)
+            self._check_lifecycle.record_repaired_patch(display.patch)
+        except (ValueError, json.JSONDecodeError) as error:
+            self._set_local_validation("Could not display the repaired PATCH: %s" % error)
+        finally:
+            self._repair_reply = None
+            self._check_lifecycle.finish_repair_request()
+            self._set_repair_busy(False)
+            self._render_check_lifecycle()
+            reply.deleteLater()
+
     def _set_generate_busy(self, busy: bool, message: str | None = None) -> None:
         self.generate_button.setEnabled(not busy)
         self.generate_button.setText("Generating…" if busy else "Generate")
+        self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
+        self.repair_button.setEnabled(not busy and self._check_lifecycle.can_repair)
         if message is not None:
             self._set_local_validation(message)
 
     def _set_check_busy(self, busy: bool) -> None:
         self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
+        self.repair_button.setEnabled(not busy and self._check_lifecycle.can_repair)
         self.check_button.setText("Checking…" if busy else "Check")
+
+    def _set_repair_busy(self, busy: bool, message: str | None = None) -> None:
+        self.generate_button.setEnabled(not busy)
+        self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
+        self.repair_button.setEnabled(not busy and self._check_lifecycle.can_repair)
+        self.repair_button.setText("Repairing…" if busy else "Repair")
+        if message is not None:
+            self._set_local_validation(message)
 
     def _render_check_lifecycle(self) -> None:
         self.check_button.setEnabled(self._check_lifecycle.can_check)
+        self.repair_button.setEnabled(self._check_lifecycle.can_repair)
         self.houdini_check_output.setPlainText(self._check_lifecycle.houdini_check_text)
+
+    @staticmethod
+    def _classic_current_context_inspector():
+        try:
+            from houdini_chat_bridge.context import inspect_current_context
+        except ImportError as error:
+            raise RuntimeError(
+                "Classic Houdini Chat Bridge context export is unavailable. "
+                "Install its development package before repairing."
+            ) from error
+        return inspect_current_context
 
     def _set_local_validation(self, message: str) -> None:
         self.local_validation_output.setPlainText(message)
