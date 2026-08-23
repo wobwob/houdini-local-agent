@@ -6,11 +6,11 @@ PANEL_PATH = Path(__file__).parents[1] / "src" / "houdini_local_agent" / "panel.
 
 
 class PanelSafetyTests(unittest.TestCase):
-    def test_panel_has_no_classic_bridge_execution_or_hom_mutation_calls(self):
+    def test_panel_has_no_execute_button_or_hom_mutation_calls(self):
         source = PANEL_PATH.read_text(encoding="utf-8")
 
-        self.assertNotIn("houdini_chat_bridge.executor", source)
-        self.assertNotIn("execute_operations", source)
+        self.assertNotIn('QPushButton("Execute")', source)
+        self.assertNotIn("dry_run=False", source)
         for mutation_call in (
             "createNode(",
             "destroy(",

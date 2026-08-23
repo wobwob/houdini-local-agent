@@ -2,6 +2,7 @@ import unittest
 
 from houdini_local_agent.presentation import (
     build_generation_display,
+    build_houdini_check_display,
     format_health_status,
     service_unavailable_message,
 )
@@ -21,7 +22,8 @@ class PresentationTests(unittest.TestCase):
 
         self.assertIn('"action": "set_parameter"', display.patch_text)
         self.assertIn("PATCH", display.status_text)
-        self.assertIn("Local semantic validation passed.", display.status_text)
+        self.assertIn("STRUCTURED OUTPUT", display.status_text)
+        self.assertIn("✓ Passed", display.status_text)
         self.assertFalse(display.has_semantic_errors)
 
     def test_formats_semantic_errors_without_hiding_the_patch(self):
@@ -46,6 +48,33 @@ class PresentationTests(unittest.TestCase):
             service_unavailable_message(),
             "Local Agent service is not reachable at 127.0.0.1:8765.",
         )
+
+    def test_formats_successful_houdini_preflight(self):
+        display = build_houdini_check_display(
+            {"success": True, "operations_requested": [{"action": "set_parameter"}]}
+        )
+
+        self.assertTrue(display.passed)
+        self.assertIn("Preflight passed", display.status_text)
+        self.assertIn("No scene changes were made.", display.status_text)
+
+    def test_preserves_detailed_houdini_preflight_errors(self):
+        display = build_houdini_check_display(
+            {
+                "success": False,
+                "errors": [
+                    {
+                        "operation_index": 1,
+                        "action": "set_parameter",
+                        "message": "Parameter 'uniform_scale' does not exist on /obj/geo1/SCALE_BODY.",
+                    }
+                ],
+            }
+        )
+
+        self.assertFalse(display.passed)
+        self.assertIn("Operation 2 (set_parameter)", display.status_text)
+        self.assertIn("uniform_scale", display.status_text)
 
 
 if __name__ == "__main__":

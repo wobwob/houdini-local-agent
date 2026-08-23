@@ -8,10 +8,19 @@ from typing import Any
 import hou
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
+from .bridge_check import (
+    GeneratedPatchContext,
+    HoudiniContextChangedError,
+    capture_generated_patch_context,
+    resolve_guarded_execution_root,
+    run_bridge_check,
+)
+from .check_state import CheckLifecycle
 from .context_export import export_selected_upstream_context
 from .presentation import (
     LOCAL_AGENT_URL,
     build_generation_display,
+    build_houdini_check_display,
     format_health_status,
     service_unavailable_message,
 )
@@ -23,7 +32,7 @@ def create_panel() -> QtWidgets.QWidget:
 
 
 class HoudiniLocalAgentPanel(QtWidgets.QWidget):
-    """Capture read-only context and display a Local Agent PATCH without execution."""
+    """Generate and dry-run-check Local Agent PATCHes without scene mutation."""
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -32,6 +41,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._network_manager = QtNetwork.QNetworkAccessManager(self)
         self._health_reply: QtNetwork.QNetworkReply | None = None
         self._generate_reply: QtNetwork.QNetworkReply | None = None
+        self._check_lifecycle = CheckLifecycle()
         self._build_ui()
         self._check_health()
 
@@ -85,15 +95,32 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         patch_layout.addWidget(self.patch_output)
         layout.addWidget(patch_group, 1)
 
-        status_group = QtWidgets.QGroupBox("Status / errors")
-        status_layout = QtWidgets.QVBoxLayout(status_group)
-        self.status_output = QtWidgets.QPlainTextEdit()
-        self.status_output.setReadOnly(True)
-        self.status_output.setMinimumHeight(100)
-        status_layout.addWidget(self.status_output)
-        layout.addWidget(status_group)
+        validation_group = QtWidgets.QGroupBox("Local Validation")
+        validation_layout = QtWidgets.QVBoxLayout(validation_group)
+        self.local_validation_output = QtWidgets.QPlainTextEdit()
+        self.local_validation_output.setReadOnly(True)
+        self.local_validation_output.setMinimumHeight(120)
+        self.local_validation_output.setPlainText("Waiting for generated PATCH.")
+        validation_layout.addWidget(self.local_validation_output)
+        check_buttons = QtWidgets.QHBoxLayout()
+        check_buttons.addStretch(1)
+        self.check_button = QtWidgets.QPushButton("Check")
+        self.check_button.setEnabled(False)
+        check_buttons.addWidget(self.check_button)
+        validation_layout.addLayout(check_buttons)
+        layout.addWidget(validation_group)
+
+        check_group = QtWidgets.QGroupBox("Houdini Check")
+        check_layout = QtWidgets.QVBoxLayout(check_group)
+        self.houdini_check_output = QtWidgets.QPlainTextEdit()
+        self.houdini_check_output.setReadOnly(True)
+        self.houdini_check_output.setMinimumHeight(120)
+        self.houdini_check_output.setPlainText(self._check_lifecycle.houdini_check_text)
+        check_layout.addWidget(self.houdini_check_output)
+        layout.addWidget(check_group)
 
         self.generate_button.clicked.connect(self._generate)
+        self.check_button.clicked.connect(self._schedule_check)
 
     def _check_health(self) -> None:
         request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/health" % LOCAL_AGENT_URL))
@@ -121,14 +148,20 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             return
         request_text = self.request_editor.toPlainText().strip()
         if not request_text:
-            self._set_status("Enter a request before generating a Local Agent PATCH.")
+            self._set_local_validation("Enter a request before generating a Local Agent PATCH.")
             return
+
+        self._check_lifecycle.begin_generation()
+        self.patch_output.clear()
+        self._set_local_validation("Waiting for structured Local Agent response…")
+        self._render_check_lifecycle()
 
         try:
             self._require_main_thread()
+            generated_context = self._capture_generated_patch_context()
             context = self._capture_selected_upstream_context()
         except Exception as error:
-            self._set_status(str(error))
+            self._set_local_validation(str(error))
             return
 
         payload = json.dumps({"context": context, "request": request_text}).encode("utf-8")
@@ -139,8 +172,23 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         )
         reply = self._network_manager.post(request, payload)
         self._generate_reply = reply
-        self._set_busy(True, "Generating PATCH from the local Qwen model…")
-        reply.finished.connect(lambda: self._handle_generate_reply(reply))
+        self._set_generate_busy(True, "Generating PATCH from the local Qwen model…")
+        reply.finished.connect(
+            lambda: self._handle_generate_reply(reply, generated_context)
+        )
+
+    def _capture_generated_patch_context(self) -> GeneratedPatchContext:
+        try:
+            from houdini_chat_bridge.context import inspect_current_context
+        except ImportError as error:
+            raise RuntimeError(
+                "Classic Houdini Chat Bridge context export is unavailable. "
+                "Install its development package before generating."
+            ) from error
+        return capture_generated_patch_context(
+            inspect_current_context=inspect_current_context,
+            resolve_node=hou.node,
+        )
 
     def _capture_selected_upstream_context(self) -> str:
         """Use the Classic Bridge's read-only context/export API unchanged."""
@@ -163,37 +211,89 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             format_context=format_context_for_chatgpt,
         )
 
-    def _handle_generate_reply(self, reply: QtNetwork.QNetworkReply) -> None:
+    def _handle_generate_reply(
+        self, reply: QtNetwork.QNetworkReply, generated_context: GeneratedPatchContext
+    ) -> None:
         try:
             if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
-                self._set_status(
+                self._set_local_validation(
                     "%s\n%s" % (service_unavailable_message(), reply.errorString())
                 )
                 self.agent_status_label.setText("○ Local Agent unavailable")
                 return
             status = _http_status(reply)
             if status != 200:
-                self._set_status(_http_error_message(status, _reply_text(reply)))
+                self._set_local_validation(_http_error_message(status, _reply_text(reply)))
                 return
 
             display = build_generation_display(_json_reply(reply))
             self.patch_output.setPlainText(display.patch_text)
-            self._set_status(display.status_text)
+            self._set_local_validation(display.status_text)
+            self._check_lifecycle.record_generated_patch(display.patch, generated_context)
+            self._render_check_lifecycle()
         except (ValueError, json.JSONDecodeError) as error:
-            self._set_status("Could not display the Local Agent response: %s" % error)
+            self._set_local_validation("Could not display the Local Agent response: %s" % error)
         finally:
             self._generate_reply = None
-            self._set_busy(False)
+            self._set_generate_busy(False)
             reply.deleteLater()
 
-    def _set_busy(self, busy: bool, message: str | None = None) -> None:
+    def _schedule_check(self) -> None:
+        if not self._check_lifecycle.can_check:
+            return
+        self._set_check_busy(True)
+        self.houdini_check_output.setPlainText("Running Classic Bridge preflight…")
+        QtCore.QTimer.singleShot(0, self._run_check)
+
+    def _run_check(self) -> None:
+        try:
+            self._require_main_thread()
+            generated_context = self._check_lifecycle.generated_context
+            patch = self._check_lifecycle.patch
+            if generated_context is None or patch is None:
+                return
+            from houdini_chat_bridge.context import inspect_current_context
+            from houdini_chat_bridge.executor import execute_operations
+
+            parent = resolve_guarded_execution_root(
+                generated_context,
+                inspect_current_context=inspect_current_context,
+                resolve_node=hou.node,
+            )
+            result = run_bridge_check(
+                parent=parent,
+                patch=patch,
+                execute_operations=execute_operations,
+            )
+            self._check_lifecycle.record_check_result(
+                build_houdini_check_display(result).status_text
+            )
+        except HoudiniContextChangedError as error:
+            self._check_lifecycle.invalidate_for_context_change(str(error))
+        except Exception as error:
+            self._check_lifecycle.record_check_result(
+                "✗ Houdini Check could not run\n\n%s" % error
+            )
+        finally:
+            self._set_check_busy(False)
+            self._render_check_lifecycle()
+
+    def _set_generate_busy(self, busy: bool, message: str | None = None) -> None:
         self.generate_button.setEnabled(not busy)
         self.generate_button.setText("Generating…" if busy else "Generate")
         if message is not None:
-            self._set_status(message)
+            self._set_local_validation(message)
 
-    def _set_status(self, message: str) -> None:
-        self.status_output.setPlainText(message)
+    def _set_check_busy(self, busy: bool) -> None:
+        self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
+        self.check_button.setText("Checking…" if busy else "Check")
+
+    def _render_check_lifecycle(self) -> None:
+        self.check_button.setEnabled(self._check_lifecycle.can_check)
+        self.houdini_check_output.setPlainText(self._check_lifecycle.houdini_check_text)
+
+    def _set_local_validation(self, message: str) -> None:
+        self.local_validation_output.setPlainText(message)
 
     @staticmethod
     def _require_main_thread() -> None:
