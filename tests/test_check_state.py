@@ -106,6 +106,58 @@ class CheckLifecycleTests(unittest.TestCase):
         self.assertFalse(lifecycle.can_repair)
         self.assertIn(REPAIR_LIMIT_MESSAGE, lifecycle.houdini_check_text)
 
+    def test_review_is_enabled_only_after_a_successful_check(self):
+        lifecycle = CheckLifecycle()
+
+        self.assertFalse(lifecycle.can_review)
+        self._record_generated_patch(lifecycle)
+        self.assertFalse(lifecycle.can_review)
+        lifecycle.record_check_result("✗ PREFLIGHT FAILED", passed=False)
+        self.assertFalse(lifecycle.can_review)
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+
+        self.assertTrue(lifecycle.can_review)
+
+    def test_check_rerun_and_new_generation_invalidate_review(self):
+        lifecycle = CheckLifecycle()
+        self._record_generated_patch(lifecycle)
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+        lifecycle.begin_review()
+        lifecycle.record_intent_review_result("INTENT REVIEW\n\n✓ Passed", passed=True)
+
+        lifecycle.begin_check()
+
+        self.assertFalse(lifecycle.can_review)
+        self.assertEqual(lifecycle.intent_review_text, "Not run")
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+        lifecycle.begin_review()
+        lifecycle.record_intent_review_result("INTENT REVIEW\n\n✓ Passed", passed=True)
+        lifecycle.begin_generation()
+
+        self.assertFalse(lifecycle.can_review)
+        self.assertEqual(lifecycle.intent_review_text, "Not run")
+
+    def test_repair_replaces_patch_and_invalidates_review_state(self):
+        lifecycle = CheckLifecycle()
+        self._record_generated_patch(lifecycle, [{"action": "old"}])
+        lifecycle.record_check_result("✗ PREFLIGHT FAILED", passed=False)
+        lifecycle.begin_repair()
+        lifecycle.record_repaired_patch([{"action": "new"}])
+
+        self.assertFalse(lifecycle.can_review)
+        self.assertEqual(lifecycle.intent_review_text, "Not run")
+
+    def test_context_change_rejects_a_checked_patch_before_review(self):
+        lifecycle = CheckLifecycle()
+        self._record_generated_patch(lifecycle)
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+        self.assertTrue(lifecycle.can_review)
+
+        lifecycle.invalidate_for_context_change("The Houdini context changed.")
+
+        self.assertFalse(lifecycle.can_review)
+        self.assertEqual(lifecycle.intent_review_text, "Not run")
+
 
 if __name__ == "__main__":
     unittest.main()

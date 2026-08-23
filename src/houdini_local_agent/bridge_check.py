@@ -10,7 +10,7 @@ from typing import Any
 CHECK_LABEL = "Houdini Local Agent experimental Check"
 CONTEXT_CHANGED_MESSAGE = (
     "The Houdini context changed since this PATCH was generated. "
-    "Generate a new PATCH before checking or repairing it."
+    "Generate a new PATCH before checking, repairing, or reviewing it."
 )
 
 

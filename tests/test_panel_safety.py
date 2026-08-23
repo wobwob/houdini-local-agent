@@ -11,8 +11,11 @@ class PanelSafetyTests(unittest.TestCase):
 
         self.assertNotIn('QPushButton("Execute")', source)
         self.assertIn('QPushButton("Repair")', source)
+        self.assertIn('QPushButton("Review")', source)
         self.assertNotIn("dry_run=False", source)
         self.assertEqual(source.count("self._schedule_check"), 1)
+        self.assertEqual(source.count("self.review_button.clicked.connect(self._review)"), 1)
+        self.assertIn('QtCore.QUrl("%s/review" % LOCAL_AGENT_URL)', source)
         for mutation_call in (
             "createNode(",
             "destroy(",

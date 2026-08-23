@@ -1,6 +1,6 @@
 from typing import Annotated, Any, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # ------------------------------------------------------------------
 # Bridge references
@@ -184,6 +184,33 @@ class AgentResponse(StrictModel):
     message: str
     patch: list[Operation]
     warnings: list[str] = Field(default_factory=list)
+
+
+class ReviewIssue(StrictModel):
+    """One concrete intent/completeness concern in a checked PATCH."""
+
+    category: Literal[
+        "missing_requirement",
+        "unnecessary_change",
+        "semantic_concern",
+    ]
+    message: str
+
+
+class IntentReviewResponse(StrictModel):
+    """Structured diagnosis of whether a checked PATCH meets user intent."""
+
+    passed: bool
+    summary: str
+    issues: list[ReviewIssue] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_issue_consistency(self) -> "IntentReviewResponse":
+        if self.passed and self.issues:
+            raise ValueError("A passing Intent Review must not include issues.")
+        if not self.passed and not self.issues:
+            raise ValueError("A failing Intent Review must include at least one issue.")
+        return self
 
 def validate_local_semantics(result: AgentResponse) -> list[str]:
     errors: list[str] = []

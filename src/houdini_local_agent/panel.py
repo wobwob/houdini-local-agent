@@ -21,6 +21,7 @@ from .presentation import (
     LOCAL_AGENT_URL,
     build_generation_display,
     build_houdini_check_display,
+    build_intent_review_display,
     format_health_status,
     service_unavailable_message,
 )
@@ -42,6 +43,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._health_reply: QtNetwork.QNetworkReply | None = None
         self._generate_reply: QtNetwork.QNetworkReply | None = None
         self._repair_reply: QtNetwork.QNetworkReply | None = None
+        self._review_reply: QtNetwork.QNetworkReply | None = None
+        self._check_in_progress = False
         self._check_lifecycle = CheckLifecycle()
         self._build_ui()
         self._check_health()
@@ -111,6 +114,9 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.repair_button = QtWidgets.QPushButton("Repair")
         self.repair_button.setEnabled(False)
         check_buttons.addWidget(self.repair_button)
+        self.review_button = QtWidgets.QPushButton("Review")
+        self.review_button.setEnabled(False)
+        check_buttons.addWidget(self.review_button)
         validation_layout.addLayout(check_buttons)
         layout.addWidget(validation_group)
 
@@ -123,9 +129,19 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         check_layout.addWidget(self.houdini_check_output)
         layout.addWidget(check_group)
 
+        review_group = QtWidgets.QGroupBox("Intent Review")
+        review_layout = QtWidgets.QVBoxLayout(review_group)
+        self.intent_review_output = QtWidgets.QPlainTextEdit()
+        self.intent_review_output.setReadOnly(True)
+        self.intent_review_output.setMinimumHeight(120)
+        self.intent_review_output.setPlainText(self._check_lifecycle.intent_review_text)
+        review_layout.addWidget(self.intent_review_output)
+        layout.addWidget(review_group)
+
         self.generate_button.clicked.connect(self._generate)
         self.check_button.clicked.connect(self._schedule_check)
         self.repair_button.clicked.connect(self._repair)
+        self.review_button.clicked.connect(self._review)
 
     def _check_health(self) -> None:
         request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/health" % LOCAL_AGENT_URL))
@@ -149,7 +165,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             reply.deleteLater()
 
     def _generate(self) -> None:
-        if self._generate_reply is not None or self._repair_reply is not None:
+        if self._action_in_progress():
             return
         request_text = self.request_editor.toPlainText().strip()
         if not request_text:
@@ -256,8 +272,10 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             reply.deleteLater()
 
     def _schedule_check(self) -> None:
-        if not self._check_lifecycle.can_check:
+        if self._action_in_progress() or not self._check_lifecycle.can_check:
             return
+        self._check_lifecycle.begin_check()
+        self._check_in_progress = True
         self._set_check_busy(True)
         self.houdini_check_output.setPlainText("Running Classic Bridge preflight…")
         QtCore.QTimer.singleShot(0, self._run_check)
@@ -290,15 +308,17 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             self._check_lifecycle.invalidate_for_context_change(str(error))
         except Exception as error:
             self._check_lifecycle.record_check_result(
-                "✗ Houdini Check could not run\n\n%s" % error
+                "✗ Houdini Check could not run\n\n%s" % error,
+                passed=False,
             )
         finally:
+            self._check_in_progress = False
             self._set_check_busy(False)
             self._render_check_lifecycle()
 
     def _repair(self) -> None:
         """Request one user-initiated repair without triggering another Check."""
-        if self._generate_reply is not None or self._repair_reply is not None:
+        if self._action_in_progress():
             return
         if not self._check_lifecycle.can_repair:
             return
@@ -369,31 +389,120 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             self._render_check_lifecycle()
             reply.deleteLater()
 
+    def _review(self) -> None:
+        """Request a manual diagnosis of the exact Bridge-checked PATCH."""
+        if self._action_in_progress() or not self._check_lifecycle.can_review:
+            return
+        try:
+            self._require_main_thread()
+            generated_context = self._check_lifecycle.generated_context
+            if generated_context is None:
+                return
+            resolve_guarded_execution_root(
+                generated_context,
+                inspect_current_context=self._classic_current_context_inspector(),
+                resolve_node=hou.node,
+            )
+            self._check_lifecycle.begin_review()
+            payload = json.dumps(
+                {
+                    "context": self._check_lifecycle.original_context,
+                    "request": self._check_lifecycle.original_request,
+                    "patch": self._check_lifecycle.patch,
+                    "houdini_check_passed": True,
+                }
+            ).encode("utf-8")
+        except HoudiniContextChangedError as error:
+            self._check_lifecycle.invalidate_for_context_change(str(error))
+            self._render_check_lifecycle()
+            return
+        except Exception as error:
+            self._set_local_validation("Intent Review could not start: %s" % error)
+            return
+
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/review" % LOCAL_AGENT_URL))
+        request.setHeader(
+            QtNetwork.QNetworkRequest.KnownHeaders.ContentTypeHeader,
+            "application/json",
+        )
+        reply = self._network_manager.post(request, payload)
+        self._review_reply = reply
+        self._set_review_busy(True, "Reviewing checked PATCH against the original intent…")
+        self.intent_review_output.setPlainText("Running Local Qwen intent review…")
+        reply.finished.connect(lambda: self._handle_review_reply(reply))
+
+    def _handle_review_reply(self, reply: QtNetwork.QNetworkReply) -> None:
+        try:
+            if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
+                self._set_local_validation(
+                    "Intent Review request failed.\n%s\n%s"
+                    % (service_unavailable_message(), reply.errorString())
+                )
+                self.agent_status_label.setText("○ Local Agent unavailable")
+                return
+            status = _http_status(reply)
+            if status != 200:
+                self._set_local_validation(
+                    "Intent Review request failed.\n%s"
+                    % _http_error_message(status, _reply_text(reply))
+                )
+                return
+
+            display = build_intent_review_display(_json_reply(reply))
+            self._check_lifecycle.record_intent_review_result(
+                display.status_text,
+                passed=display.passed,
+            )
+        except (ValueError, json.JSONDecodeError) as error:
+            self._set_local_validation("Could not display the Intent Review: %s" % error)
+        finally:
+            self._review_reply = None
+            self._check_lifecycle.finish_review_request()
+            self._set_review_busy(False)
+            self._render_check_lifecycle()
+            reply.deleteLater()
+
     def _set_generate_busy(self, busy: bool, message: str | None = None) -> None:
-        self.generate_button.setEnabled(not busy)
         self.generate_button.setText("Generating…" if busy else "Generate")
-        self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
-        self.repair_button.setEnabled(not busy and self._check_lifecycle.can_repair)
+        self._sync_action_buttons()
         if message is not None:
             self._set_local_validation(message)
 
     def _set_check_busy(self, busy: bool) -> None:
-        self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
-        self.repair_button.setEnabled(not busy and self._check_lifecycle.can_repair)
         self.check_button.setText("Checking…" if busy else "Check")
+        self._sync_action_buttons()
 
     def _set_repair_busy(self, busy: bool, message: str | None = None) -> None:
-        self.generate_button.setEnabled(not busy)
-        self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
-        self.repair_button.setEnabled(not busy and self._check_lifecycle.can_repair)
         self.repair_button.setText("Repairing…" if busy else "Repair")
+        self._sync_action_buttons()
+        if message is not None:
+            self._set_local_validation(message)
+
+    def _set_review_busy(self, busy: bool, message: str | None = None) -> None:
+        self.review_button.setText("Reviewing…" if busy else "Review")
+        self._sync_action_buttons()
         if message is not None:
             self._set_local_validation(message)
 
     def _render_check_lifecycle(self) -> None:
-        self.check_button.setEnabled(self._check_lifecycle.can_check)
-        self.repair_button.setEnabled(self._check_lifecycle.can_repair)
+        self._sync_action_buttons()
         self.houdini_check_output.setPlainText(self._check_lifecycle.houdini_check_text)
+        self.intent_review_output.setPlainText(self._check_lifecycle.intent_review_text)
+
+    def _action_in_progress(self) -> bool:
+        return (
+            self._generate_reply is not None
+            or self._repair_reply is not None
+            or self._review_reply is not None
+            or self._check_in_progress
+        )
+
+    def _sync_action_buttons(self) -> None:
+        busy = self._action_in_progress()
+        self.generate_button.setEnabled(not busy)
+        self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
+        self.repair_button.setEnabled(not busy and self._check_lifecycle.can_repair)
+        self.review_button.setEnabled(not busy and self._check_lifecycle.can_review)
 
     @staticmethod
     def _classic_current_context_inspector():
@@ -402,7 +511,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         except ImportError as error:
             raise RuntimeError(
                 "Classic Houdini Chat Bridge context export is unavailable. "
-                "Install its development package before repairing."
+                "Install its development package before checking, repairing, or reviewing."
             ) from error
         return inspect_current_context
 

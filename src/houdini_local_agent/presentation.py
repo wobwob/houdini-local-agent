@@ -29,6 +29,14 @@ class HoudiniCheckDisplay:
     passed: bool
 
 
+@dataclass(frozen=True)
+class IntentReviewDisplay:
+    """Structured Intent Review result ready for the panel."""
+
+    status_text: str
+    passed: bool
+
+
 def format_health_status(payload: object) -> str:
     """Return a concise Local Agent health label from a decoded response."""
     if not isinstance(payload, Mapping):
@@ -115,3 +123,49 @@ def build_houdini_check_display(result: object) -> HoudiniCheckDisplay:
             heading += " (%s)" % action
         lines.extend([heading + ":", str(message), ""])
     return HoudiniCheckDisplay(status_text="\n".join(lines).rstrip(), passed=False)
+
+
+def build_intent_review_display(payload: object) -> IntentReviewDisplay:
+    """Validate and present a structured ``/review`` response."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Review response must be a JSON object.")
+    result = payload.get("result")
+    if not isinstance(result, Mapping):
+        raise ValueError("Review response is missing its result object.")
+    passed = result.get("passed")
+    summary = result.get("summary")
+    issues = result.get("issues")
+    if not isinstance(passed, bool):
+        raise ValueError("Review response result is missing its passed boolean.")
+    if not isinstance(summary, str):
+        raise ValueError("Review response result is missing its summary.")
+    if not isinstance(issues, list):
+        raise ValueError("Review response result is missing its issues list.")
+    if passed and issues:
+        raise ValueError("A passing Review response must not include issues.")
+    if not passed and not issues:
+        raise ValueError("A failing Review response must include at least one issue.")
+
+    issue_messages: list[str] = []
+    for issue in issues:
+        if not isinstance(issue, Mapping):
+            raise ValueError("Review response issues must be objects.")
+        category = issue.get("category")
+        message = issue.get("message")
+        if category not in {
+            "missing_requirement",
+            "unnecessary_change",
+            "semantic_concern",
+        } or not isinstance(message, str):
+            raise ValueError("Review response contains an invalid issue.")
+        issue_messages.append("- %s" % message)
+
+    if passed:
+        lines = ["INTENT REVIEW", "", "✓ Passed"]
+    else:
+        lines = ["INTENT REVIEW", "", "✗ Issues found"]
+    if summary:
+        lines.extend(["", summary])
+    if issue_messages:
+        lines.extend(["", *issue_messages])
+    return IntentReviewDisplay(status_text="\n".join(lines), passed=passed)

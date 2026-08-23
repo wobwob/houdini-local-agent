@@ -2,7 +2,11 @@ import unittest
 
 from pydantic import ValidationError
 
-from houdini_local_agent.models import AgentResponse, validate_local_semantics
+from houdini_local_agent.models import (
+    AgentResponse,
+    IntentReviewResponse,
+    validate_local_semantics,
+)
 
 
 class ModelValidationTests(unittest.TestCase):
@@ -93,6 +97,66 @@ class ModelValidationTests(unittest.TestCase):
             validate_local_semantics(result),
             ["Operation 1: duplicate id 'duplicate'"],
         )
+
+    def test_intent_review_accepts_a_valid_pass(self):
+        response = IntentReviewResponse.model_validate(
+            {
+                "passed": True,
+                "summary": "The PATCH satisfies the explicit request.",
+                "issues": [],
+            }
+        )
+
+        self.assertTrue(response.passed)
+        self.assertEqual(response.issues, [])
+
+    def test_intent_review_accepts_concrete_issues(self):
+        response = IntentReviewResponse.model_validate(
+            {
+                "passed": False,
+                "summary": "The requested layout operation is missing.",
+                "issues": [
+                    {
+                        "category": "missing_requirement",
+                        "message": "SCALE_BODY has no Network Editor position.",
+                    }
+                ],
+            }
+        )
+
+        self.assertFalse(response.passed)
+        self.assertEqual(response.issues[0].category, "missing_requirement")
+
+    def test_intent_review_rejects_inconsistent_or_malformed_responses(self):
+        with self.assertRaises(ValidationError):
+            IntentReviewResponse.model_validate(
+                {
+                    "passed": True,
+                    "summary": "Looks good.",
+                    "issues": [
+                        {
+                            "category": "missing_requirement",
+                            "message": "This cannot accompany a pass.",
+                        }
+                    ],
+                }
+            )
+        with self.assertRaises(ValidationError):
+            IntentReviewResponse.model_validate(
+                {
+                    "passed": False,
+                    "summary": "Problems found.",
+                    "issues": [],
+                }
+            )
+        with self.assertRaises(ValidationError):
+            IntentReviewResponse.model_validate(
+                {
+                    "passed": False,
+                    "summary": "Problems found.",
+                    "issues": [{"category": "unsupported", "message": "Nope."}],
+                }
+            )
 
 
 if __name__ == "__main__":

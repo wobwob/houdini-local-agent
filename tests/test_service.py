@@ -1,9 +1,18 @@
 import unittest
 from unittest.mock import patch
 
-from houdini_local_agent.models import AgentResponse
-from houdini_local_agent.prompts import REPAIR_SYSTEM_PROMPT
-from houdini_local_agent.service import RepairRequest, repair
+from pydantic import ValidationError
+
+from houdini_local_agent.models import AgentResponse, IntentReviewResponse
+from houdini_local_agent.prompts import REVIEW_SYSTEM_PROMPT, REPAIR_SYSTEM_PROMPT, SYSTEM_PROMPT
+from houdini_local_agent.service import (
+    GenerateRequest,
+    RepairRequest,
+    ReviewRequest,
+    generate,
+    repair,
+    review,
+)
 
 
 class RepairServiceTests(unittest.TestCase):
@@ -60,6 +69,84 @@ class RepairServiceTests(unittest.TestCase):
         self.assertIn("Insert SCALE_BODY.", arguments["user_prompt"])
         self.assertIn('"path": "SCALE_BODY"', arguments["user_prompt"])
         self.assertIn(check_error, arguments["user_prompt"])
+
+    def test_generate_endpoint_retains_structured_patch_behavior(self):
+        generated_result = AgentResponse.model_validate(
+            {
+                "message": "Set the requested parameter.",
+                "patch": [
+                    {
+                        "action": "set_parameter",
+                        "node": {"path": "MOVE_BODY"},
+                        "parameter": "ty",
+                        "value": 2.5,
+                    }
+                ],
+            }
+        )
+        with patch(
+            "houdini_local_agent.service.generate_patch", return_value=generated_result
+        ) as generate_patch:
+            response = generate(
+                GenerateRequest(
+                    context="MOVE_BODY [Sop/xform]",
+                    request="Set MOVE_BODY ty to 2.5.",
+                )
+            )
+
+        self.assertEqual(response.result, generated_result)
+        self.assertEqual(response.semantic_errors, [])
+        self.assertEqual(generate_patch.call_args.kwargs["system_prompt"], SYSTEM_PROMPT)
+
+
+class ReviewServiceTests(unittest.TestCase):
+    def test_review_sends_exact_checked_proposal_to_qwen_and_returns_structured_result(self):
+        checked_patch = [
+            {
+                "action": "set_parameter",
+                "node": {"path": "MOVE_BODY"},
+                "parameter": "ty",
+                "value": 2.5,
+            }
+        ]
+        result = IntentReviewResponse.model_validate(
+            {
+                "passed": True,
+                "summary": "The requested parameter is changed without unrelated nodes.",
+                "issues": [],
+            }
+        )
+        request = ReviewRequest(
+            context="MOVE_BODY [Sop/xform]",
+            request="Set MOVE_BODY Translate Y parameter ty to 2.5.",
+            patch=checked_patch,
+            houdini_check_passed=True,
+        )
+
+        with patch(
+            "houdini_local_agent.service.generate_structured_response", return_value=result
+        ) as generate_structured_response:
+            response = review(request)
+
+        self.assertEqual(response.result, result)
+        arguments = generate_structured_response.call_args.kwargs
+        self.assertEqual(arguments["system_prompt"], REVIEW_SYSTEM_PROMPT)
+        self.assertEqual(arguments["response_model"], IntentReviewResponse)
+        self.assertFalse(arguments["think"])
+        self.assertIn("The current PATCH passed Houdini Bridge preflight.", arguments["user_prompt"])
+        self.assertIn("MOVE_BODY [Sop/xform]", arguments["user_prompt"])
+        self.assertIn("Set MOVE_BODY Translate Y parameter ty to 2.5.", arguments["user_prompt"])
+        self.assertIn('"parameter": "ty"', arguments["user_prompt"])
+        self.assertIn('"value": 2.5', arguments["user_prompt"])
+
+    def test_review_request_refuses_a_patch_that_has_not_passed_check(self):
+        with self.assertRaises(ValidationError):
+            ReviewRequest(
+                context="MOVE_BODY [Sop/xform]",
+                request="Set MOVE_BODY ty to 2.5.",
+                patch=[],
+                houdini_check_passed=False,
+            )
 
 
 if __name__ == "__main__":

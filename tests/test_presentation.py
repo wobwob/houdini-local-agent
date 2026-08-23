@@ -3,6 +3,7 @@ import unittest
 from houdini_local_agent.presentation import (
     build_generation_display,
     build_houdini_check_display,
+    build_intent_review_display,
     format_health_status,
     service_unavailable_message,
 )
@@ -75,6 +76,47 @@ class PresentationTests(unittest.TestCase):
         self.assertFalse(display.passed)
         self.assertIn("Operation 2 (set_parameter)", display.status_text)
         self.assertIn("uniform_scale", display.status_text)
+
+    def test_formats_a_passing_intent_review(self):
+        display = build_intent_review_display(
+            {
+                "result": {
+                    "passed": True,
+                    "summary": "All explicit requirements are satisfied.",
+                    "issues": [],
+                }
+            }
+        )
+
+        self.assertTrue(display.passed)
+        self.assertIn("INTENT REVIEW", display.status_text)
+        self.assertIn("✓ Passed", display.status_text)
+        self.assertIn("All explicit requirements", display.status_text)
+
+    def test_preserves_multiple_intent_review_issues(self):
+        display = build_intent_review_display(
+            {
+                "result": {
+                    "passed": False,
+                    "summary": "The PATCH is incomplete and contains an unnecessary flag.",
+                    "issues": [
+                        {
+                            "category": "missing_requirement",
+                            "message": "Requested Network Editor positioning is missing.",
+                        },
+                        {
+                            "category": "semantic_concern",
+                            "message": "replace_existing is unnecessary on the new node input.",
+                        },
+                    ],
+                }
+            }
+        )
+
+        self.assertFalse(display.passed)
+        self.assertIn("✗ Issues found", display.status_text)
+        self.assertIn("Requested Network Editor positioning is missing.", display.status_text)
+        self.assertIn("replace_existing is unnecessary", display.status_text)
 
 
 if __name__ == "__main__":
