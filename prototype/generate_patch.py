@@ -24,7 +24,11 @@ class ExistingNode(StrictModel):
 
 class CreatedNode(StrictModel):
     ref: str = Field(
-        description="ID of a node created earlier in this same PATCH."
+        description=(
+            "Exact symbolic 'id' of a create operation that appeared "
+            "EARLIER in this same PATCH. "
+            "Do not use the Houdini node name unless it is also exactly the ID."
+        )
     )
 
 
@@ -40,16 +44,43 @@ NodeRef = Union[ExistingNode, CreatedNode]
 
 class CreateNode(StrictModel):
     action: Literal["create_node"]
-    id: Optional[str] = Field(
-        default=None,
-        description="Symbolic ID used to reference this newly created node later in the PATCH.",
+
+    id: str = Field(
+        description=(
+            "Required symbolic ID for this newly created node. "
+            "Later PATCH operations must reference this exact ID using "
+            '{"ref": "<id>"}. This is NOT necessarily the Houdini node name.'
+        )
     )
+
     node_type_name: str = Field(
-        description="Real Houdini SOP operator type name, for example box, xform, null, tube."
+        description=(
+            "Exact Houdini operator type name used for node creation. "
+            "Use names such as 'box', 'xform', 'null', 'tube', "
+            "'merge', 'copytopoints'. "
+            "Do NOT prefix it with 'Sop/', 'Object/', 'op::', or descriptive text."
+        )
     )
-    name: Optional[str] = None
-    position: Optional[list[float]] = None
-    parent: Optional[NodeRef] = None
+
+    name: Optional[str] = Field(
+        default=None,
+        description="Requested Houdini node instance name."
+    )
+
+    position: Optional[list[float]] = Field(
+        default=None,
+        description="Houdini Network Editor [x, y] position."
+    )
+
+    parent: Optional[NodeRef] = Field(
+        default=None,
+        description=(
+            "NETWORK CONTAINER in which the new node must be created. "
+            "Normally OMIT this to create the node in the current SOP network. "
+            "Do NOT use a sibling processing SOP such as Box, Transform, "
+            "Null, Blast, etc. as parent merely because it precedes this node."
+        )
+    )
 
 
 class DeleteNode(StrictModel):
@@ -80,11 +111,27 @@ class SetExpression(StrictModel):
 
 class ConnectNodes(StrictModel):
     action: Literal["connect_nodes"]
+
     source: NodeRef
     target: NodeRef
-    input_index: int = 0
-    output_index: int = 0
-    replace_existing: bool = False
+
+    input_index: int = Field(
+        default=0,
+        description="Target node input connector index."
+    )
+
+    output_index: int = Field(
+        default=0,
+        description="Source node output connector index."
+    )
+
+    replace_existing: bool = Field(
+        description=(
+            "Set true when the target input is already occupied and "
+            "the requested change intentionally replaces that connection. "
+            "Set false only when the target input is currently unconnected."
+        )
+    )
 
 
 class DisconnectInput(StrictModel):
@@ -146,6 +193,61 @@ class AgentResponse(StrictModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+def validate_local_semantics(result: AgentResponse) -> list[str]:
+    errors: list[str] = []
+    known_ids: set[str] = set()
+
+    def check_ref(ref: NodeRef, operation_index: int):
+        if isinstance(ref, CreatedNode):
+            if ref.ref not in known_ids:
+                errors.append(
+                    f"Operation {operation_index}: "
+                    f"unknown or forward ref '{ref.ref}'"
+                )
+
+    for index, operation in enumerate(result.patch):
+        if isinstance(operation, CreateNode):
+            if operation.id in known_ids:
+                errors.append(
+                    f"Operation {index}: duplicate id '{operation.id}'"
+                )
+
+            if operation.parent is not None:
+                check_ref(operation.parent, index)
+
+            known_ids.add(operation.id)
+
+        elif isinstance(operation, SetParameter):
+            check_ref(operation.node, index)
+
+        elif isinstance(operation, SetExpression):
+            check_ref(operation.node, index)
+
+        elif isinstance(operation, ConnectNodes):
+            check_ref(operation.source, index)
+            check_ref(operation.target, index)
+
+        elif isinstance(operation, DisconnectInput):
+            check_ref(operation.target, index)
+
+        elif isinstance(operation, DeleteNode):
+            check_ref(operation.node, index)
+
+        elif isinstance(operation, SetNodePosition):
+            check_ref(operation.node, index)
+
+        elif isinstance(operation, SetNodeComment):
+            check_ref(operation.node, index)
+
+        elif isinstance(operation, SetDisplayFlag):
+            check_ref(operation.node, index)
+
+        elif isinstance(operation, SetRenderFlag):
+            check_ref(operation.node, index)
+
+    return errors
+
+
 SYSTEM_PROMPT = """
 You are a procedural-modeling planner for SideFX Houdini.
 
@@ -199,23 +301,106 @@ Use real SOP operator names such as:
 
 Do not hard-code /obj/geo1.
 
+SYMBOLIC REFERENCES
+
+Every node listed in CURRENT HOUDINI SOP NETWORK already exists.
+
+Existing nodes MUST always use:
+
+  {"path": "EXISTING_NODE_NAME"}
+
+Never use {"ref": ...} for an existing node.
+
+For example, if the current network lists:
+
+  BODY
+  MOVE_BODY
+  OLD_OUT
+
+then these references are:
+
+  {"path": "BODY"}
+  {"path": "MOVE_BODY"}
+  {"path": "OLD_OUT"}
+
+"ref" is ONLY for a node created by create_node earlier in the SAME PATCH.
+
+Example:
+
+Existing node:
+  {"path": "MOVE_BODY"}
+
+Newly created node:
+  create_node:
+    "id": "scale_body",
+    "name": "SCALE_BODY"
+
+Later reference:
+  {"ref": "scale_body"}
+
+PARENT SEMANTICS
+
+"parent" means the network/container in which a node is created.
+
+It does NOT describe data-flow order.
+
+For normal creation in the current SOP network, omit "parent".
+
+Data flow is established using connect_nodes.
+
 Produce the smallest PATCH that completely satisfies the user's request.
 """
-
 
 USER_PROMPT = """
 Current Houdini SOP network:
 
 - BODY [Sop/box]
 - MOVE_BODY [Sop/xform]
-- OUT_BODY [Sop/null]
-- BODY -> MOVE_BODY -> OUT_BODY
+- OLD_OUT [Sop/null]
+- BODY -> MOVE_BODY -> OLD_OUT
+- OLD_OUT is the Display and Render node.
 
 Request:
 
-Change MOVE_BODY so its Translate Y parameter 'ty' is 2.5.
-Do not create any new nodes.
+Modify this network as follows:
+
+1. Change MOVE_BODY Translate Y parameter 'ty' to 2.5.
+2. Create a Transform SOP named SCALE_BODY after MOVE_BODY.
+3. Set SCALE_BODY uniform scale parameter 'scale' to 0.75.
+4. Insert SCALE_BODY between MOVE_BODY and OLD_OUT.
+5. Rename nothing else and do not duplicate BODY, MOVE_BODY, or OLD_OUT.
+6. Keep OLD_OUT as the existing output node.
+
+Position SCALE_BODY at [2.0, -4.0].
+
+Do only the requested functional changes.
 """
+# USER_PROMPT = """
+# Current Houdini SOP network:
+
+# - BODY [Sop/box]
+# - OLD_TRANSFORM [Sop/xform]
+# - NEW_TRANSFORM [Sop/xform]
+# - OUT_BODY [Sop/null]
+
+# Connections:
+
+# BODY -> OLD_TRANSFORM -> OUT_BODY
+
+# NEW_TRANSFORM is currently disconnected.
+
+# Request:
+
+# Replace OLD_TRANSFORM with the already existing NEW_TRANSFORM.
+
+# The final network must be:
+
+# BODY -> NEW_TRANSFORM -> OUT_BODY
+
+# Delete OLD_TRANSFORM after it is no longer needed.
+
+# Do not create any new nodes.
+# """
 
 
 def main():
@@ -245,6 +430,7 @@ def main():
     content = raw["message"]["content"]
 
     result = AgentResponse.model_validate_json(content)
+    semantic_errors = validate_local_semantics(result)
 
     print(
         json.dumps(
@@ -252,6 +438,13 @@ def main():
             indent=2,
         )
     )
+
+    if semantic_errors:
+        print("\nLOCAL SEMANTIC VALIDATION FAILED:")
+        for error in semantic_errors:
+            print(f"- {error}")
+
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
