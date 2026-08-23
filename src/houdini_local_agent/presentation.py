@@ -19,6 +19,7 @@ class GenerationDisplay:
     patch_text: str
     status_text: str
     has_semantic_errors: bool
+    semantic_errors: list[str]
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class IntentReviewDisplay:
 
     status_text: str
     passed: bool
+    review_result: dict[str, Any]
 
 
 def format_health_status(payload: object) -> str:
@@ -89,6 +91,7 @@ def build_generation_display(payload: object) -> GenerationDisplay:
         patch_text=patch_text,
         status_text="\n".join(status_lines),
         has_semantic_errors=bool(semantic_errors),
+        semantic_errors=list(semantic_errors),
     )
 
 
@@ -168,4 +171,8 @@ def build_intent_review_display(payload: object) -> IntentReviewDisplay:
         lines.extend(["", summary])
     if issue_messages:
         lines.extend(["", *issue_messages])
-    return IntentReviewDisplay(status_text="\n".join(lines), passed=passed)
+    return IntentReviewDisplay(
+        status_text="\n".join(lines),
+        passed=passed,
+        review_result=dict(result),
+    )

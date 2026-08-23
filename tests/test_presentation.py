@@ -92,6 +92,7 @@ class PresentationTests(unittest.TestCase):
         self.assertIn("INTENT REVIEW", display.status_text)
         self.assertIn("✓ Passed", display.status_text)
         self.assertIn("All explicit requirements", display.status_text)
+        self.assertEqual(display.review_result["issues"], [])
 
     def test_preserves_multiple_intent_review_issues(self):
         display = build_intent_review_display(
@@ -117,6 +118,7 @@ class PresentationTests(unittest.TestCase):
         self.assertIn("✗ Issues found", display.status_text)
         self.assertIn("Requested Network Editor positioning is missing.", display.status_text)
         self.assertIn("replace_existing is unnecessary", display.status_text)
+        self.assertEqual(len(display.review_result["issues"]), 2)
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._repair_reply: QtNetwork.QNetworkReply | None = None
         self._review_reply: QtNetwork.QNetworkReply | None = None
         self._check_in_progress = False
+        self._proposal_generation = 0
         self._check_lifecycle = CheckLifecycle()
         self._build_ui()
         self._check_health()
@@ -129,6 +130,15 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         check_layout.addWidget(self.houdini_check_output)
         layout.addWidget(check_group)
 
+        validation_progress_group = QtWidgets.QGroupBox("Houdini Validation")
+        validation_progress_layout = QtWidgets.QVBoxLayout(validation_progress_group)
+        self.houdini_validation_output = QtWidgets.QPlainTextEdit()
+        self.houdini_validation_output.setReadOnly(True)
+        self.houdini_validation_output.setMinimumHeight(150)
+        self.houdini_validation_output.setPlainText(self._check_lifecycle.auto_validation_text)
+        validation_progress_layout.addWidget(self.houdini_validation_output)
+        layout.addWidget(validation_progress_group)
+
         review_group = QtWidgets.QGroupBox("Intent Review")
         review_layout = QtWidgets.QVBoxLayout(review_group)
         self.intent_review_output = QtWidgets.QPlainTextEdit()
@@ -172,6 +182,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             self._set_local_validation("Enter a request before generating a Local Agent PATCH.")
             return
 
+        self._proposal_generation += 1
+        proposal_generation = self._proposal_generation
         self._check_lifecycle.begin_generation()
         self.patch_group.setTitle("Generated PATCH")
         self.patch_output.clear()
@@ -197,7 +209,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._set_generate_busy(True, "Generating PATCH from the local Qwen model…")
         reply.finished.connect(
             lambda: self._handle_generate_reply(
-                reply, generated_context, context, request_text
+                reply, generated_context, context, request_text, proposal_generation
             )
         )
 
@@ -241,8 +253,11 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         generated_context: GeneratedPatchContext,
         original_context: str,
         original_request: str,
+        proposal_generation: int,
     ) -> None:
         try:
+            if proposal_generation != self._proposal_generation:
+                return
             if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
                 self._set_local_validation(
                     "%s\n%s" % (service_unavailable_message(), reply.errorString())
@@ -254,6 +269,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 self._set_local_validation(_http_error_message(status, _reply_text(reply)))
                 return
 
+            if not self._guard_generated_context(generated_context):
+                return
             display = build_generation_display(_json_reply(reply))
             self.patch_output.setPlainText(display.patch_text)
             self._set_local_validation(display.status_text)
@@ -262,8 +279,20 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 generated_context,
                 original_context=original_context,
                 original_request=original_request,
+                semantic_errors=display.semantic_errors,
             )
             self._render_check_lifecycle()
+            if display.has_semantic_errors:
+                self._check_lifecycle.auto_validation_text = (
+                    "HOUDINI VALIDATION\n\n✗ Generated PATCH failed local semantic validation. "
+                    "Bridge Check was not started."
+                )
+                self._render_check_lifecycle()
+                return
+            self._queue_auto_bridge_validation(
+                origin="generated",
+                proposal_generation=proposal_generation,
+            )
         except (ValueError, json.JSONDecodeError) as error:
             self._set_local_validation("Could not display the Local Agent response: %s" % error)
         finally:
@@ -271,17 +300,39 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             self._set_generate_busy(False)
             reply.deleteLater()
 
-    def _schedule_check(self) -> None:
-        if self._action_in_progress() or not self._check_lifecycle.can_check:
+    def _schedule_check(
+        self,
+        *,
+        automatic: bool = False,
+        proposal_generation: int | None = None,
+    ) -> None:
+        generation = self._proposal_generation if proposal_generation is None else proposal_generation
+        if generation != self._proposal_generation or self._operation_in_progress():
+            return
+        if automatic:
+            if not self._check_lifecycle.auto_validation_active:
+                return
+        elif self._action_in_progress():
+            return
+        if not self._check_lifecycle.can_check:
             return
         self._check_lifecycle.begin_check()
         self._check_in_progress = True
         self._set_check_busy(True)
         self.houdini_check_output.setPlainText("Running Classic Bridge preflight…")
-        QtCore.QTimer.singleShot(0, self._run_check)
+        QtCore.QTimer.singleShot(
+            0,
+            lambda: self._run_check(
+                automatic=automatic,
+                proposal_generation=generation,
+            ),
+        )
 
-    def _run_check(self) -> None:
+    def _run_check(self, *, automatic: bool, proposal_generation: int) -> None:
+        next_action: str | None = None
         try:
+            if proposal_generation != self._proposal_generation:
+                return
             self._require_main_thread()
             generated_context = self._check_lifecycle.generated_context
             patch = self._check_lifecycle.patch
@@ -304,23 +355,53 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             self._check_lifecycle.record_check_result(
                 display.status_text, passed=display.passed
             )
+            if automatic:
+                self._check_lifecycle.record_auto_bridge_check_result(
+                    display.status_text,
+                    passed=display.passed,
+                )
+                if not display.passed:
+                    if self._check_lifecycle.can_auto_bridge_repair:
+                        next_action = "repair"
+                    else:
+                        self._check_lifecycle.finish_auto_bridge_validation_failure()
         except HoudiniContextChangedError as error:
             self._check_lifecycle.invalidate_for_context_change(str(error))
         except Exception as error:
-            self._check_lifecycle.record_check_result(
-                "✗ Houdini Check could not run\n\n%s" % error,
-                passed=False,
-            )
+            error_text = "✗ Houdini Check could not run\n\n%s" % error
+            self._check_lifecycle.record_check_result(error_text, passed=False)
+            if automatic:
+                self._check_lifecycle.record_auto_bridge_check_result(error_text, passed=False)
+                self._check_lifecycle.finish_auto_bridge_validation_failure(
+                    "Bridge Check could not run."
+                )
         finally:
             self._check_in_progress = False
             self._set_check_busy(False)
             self._render_check_lifecycle()
+            if next_action == "repair":
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._start_repair(
+                        automatic=True,
+                        proposal_generation=proposal_generation,
+                    ),
+                )
 
     def _repair(self) -> None:
-        """Request one user-initiated repair without triggering another Check."""
-        if self._action_in_progress():
+        """Manually repair the current explicit diagnosis."""
+        self._start_repair(
+            automatic=False,
+            proposal_generation=self._proposal_generation,
+        )
+
+    def _start_repair(self, *, automatic: bool, proposal_generation: int) -> None:
+        if proposal_generation != self._proposal_generation or self._operation_in_progress():
             return
-        if not self._check_lifecycle.can_repair:
+        if automatic:
+            if not self._check_lifecycle.can_auto_bridge_repair:
+                return
+        elif self._action_in_progress() or not self._check_lifecycle.can_repair:
             return
         try:
             self._require_main_thread()
@@ -332,13 +413,38 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 inspect_current_context=self._classic_current_context_inspector(),
                 resolve_node=hou.node,
             )
-            attempt = self._check_lifecycle.begin_repair()
+            repair_feedback = self._check_lifecycle.repair_feedback
+            if repair_feedback is None:
+                return
+            if automatic:
+                if repair_feedback.source != "bridge_check":
+                    return
+                attempt = self._check_lifecycle.begin_auto_bridge_repair()
+                busy_message = "Running automatic Bridge Repair %d…" % attempt
+            else:
+                attempt = self._check_lifecycle.begin_repair()
+                busy_message = (
+                    "Repairing PATCH with real Houdini preflight feedback…"
+                    if repair_feedback.source == "bridge_check"
+                    else "Repairing PATCH with Intent Review feedback…"
+                )
+            if repair_feedback.source == "bridge_check":
+                feedback_payload = {
+                    "source": "bridge_check",
+                    "check_error": repair_feedback.payload,
+                }
+            else:
+                feedback_payload = {
+                    "source": "intent_review",
+                    "houdini_check_passed": True,
+                    "intent_review": repair_feedback.payload,
+                }
             payload = json.dumps(
                 {
                     "context": self._check_lifecycle.original_context,
                     "request": self._check_lifecycle.original_request,
                     "patch": self._check_lifecycle.patch,
-                    "check_error": self._check_lifecycle.latest_check_error,
+                    "feedback": feedback_payload,
                 }
             ).encode("utf-8")
         except HoudiniContextChangedError as error:
@@ -346,7 +452,13 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             self._render_check_lifecycle()
             return
         except Exception as error:
-            self._set_local_validation("Repair could not start: %s" % error)
+            if automatic:
+                self._check_lifecycle.finish_auto_bridge_validation_failure(
+                    "Automatic Bridge Repair could not start: %s" % error
+                )
+                self._render_check_lifecycle()
+            else:
+                self._set_local_validation("Repair could not start: %s" % error)
             return
 
         request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/repair" % LOCAL_AGENT_URL))
@@ -356,38 +468,143 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         )
         reply = self._network_manager.post(request, payload)
         self._repair_reply = reply
-        self._set_repair_busy(True, "Repairing PATCH with real Houdini preflight feedback…")
-        reply.finished.connect(lambda: self._handle_repair_reply(reply, attempt))
+        self._set_repair_busy(True, busy_message)
+        reply.finished.connect(
+            lambda: self._handle_repair_reply(
+                reply,
+                attempt,
+                automatic=automatic,
+                proposal_generation=proposal_generation,
+            )
+        )
 
-    def _handle_repair_reply(self, reply: QtNetwork.QNetworkReply, attempt: int) -> None:
+    def _handle_repair_reply(
+        self,
+        reply: QtNetwork.QNetworkReply,
+        attempt: int,
+        *,
+        automatic: bool,
+        proposal_generation: int,
+    ) -> None:
+        next_validation = False
         try:
+            if proposal_generation != self._proposal_generation:
+                return
             if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
                 self._set_local_validation(
                     "Repair request failed.\n%s\n%s"
                     % (service_unavailable_message(), reply.errorString())
                 )
                 self.agent_status_label.setText("○ Local Agent unavailable")
+                if automatic:
+                    self._check_lifecycle.finish_auto_bridge_validation_failure(
+                        "Automatic Bridge Repair request failed."
+                    )
                 return
             status = _http_status(reply)
             if status != 200:
                 self._set_local_validation(
                     "Repair request failed.\n%s" % _http_error_message(status, _reply_text(reply))
                 )
+                if automatic:
+                    self._check_lifecycle.finish_auto_bridge_validation_failure(
+                        "Automatic Bridge Repair request failed."
+                    )
+                return
+            generated_context = self._check_lifecycle.generated_context
+            if generated_context is None or not self._guard_generated_context(generated_context):
                 return
 
             display = build_generation_display(_json_reply(reply))
             self.patch_output.setPlainText(display.patch_text)
-            self.patch_group.setTitle("Repaired PATCH — attempt %d" % attempt)
+            label = "Automatic Bridge Repair" if automatic else "Repaired PATCH"
+            self.patch_group.setTitle("%s — attempt %d" % (label, attempt))
             self._set_local_validation(display.status_text)
-            self._check_lifecycle.record_repaired_patch(display.patch)
+            self._check_lifecycle.record_repaired_patch(
+                display.patch,
+                semantic_errors=display.semantic_errors,
+            )
+            if display.has_semantic_errors:
+                if automatic:
+                    self._check_lifecycle.finish_auto_bridge_validation_failure(
+                        "The repaired PATCH failed local semantic validation; Bridge Check was not run.",
+                        allow_manual_repair=False,
+                    )
+                return
+            if automatic:
+                self._check_lifecycle.record_auto_bridge_repair_success()
+            next_validation = True
         except (ValueError, json.JSONDecodeError) as error:
             self._set_local_validation("Could not display the repaired PATCH: %s" % error)
+            if automatic:
+                self._check_lifecycle.finish_auto_bridge_validation_failure(
+                    "Automatic Bridge Repair returned an invalid response."
+                )
         finally:
             self._repair_reply = None
             self._check_lifecycle.finish_repair_request()
             self._set_repair_busy(False)
             self._render_check_lifecycle()
+            if next_validation:
+                if automatic:
+                    QtCore.QTimer.singleShot(
+                        0,
+                        lambda: self._schedule_check(
+                            automatic=True,
+                            proposal_generation=proposal_generation,
+                        ),
+                    )
+                else:
+                    self._queue_auto_bridge_validation(
+                        origin="manual_repair",
+                        proposal_generation=proposal_generation,
+                    )
             reply.deleteLater()
+
+    def _queue_auto_bridge_validation(self, *, origin: str, proposal_generation: int) -> None:
+        """Defer automatic validation until the current Qt callback has finished."""
+        QtCore.QTimer.singleShot(
+            0,
+            lambda: self._start_auto_bridge_validation(
+                origin=origin,
+                proposal_generation=proposal_generation,
+            ),
+        )
+
+    def _start_auto_bridge_validation(self, *, origin: str, proposal_generation: int) -> None:
+        if proposal_generation != self._proposal_generation or self._operation_in_progress():
+            return
+        try:
+            self._check_lifecycle.start_auto_bridge_validation(origin=origin)
+        except RuntimeError as error:
+            self._set_local_validation(str(error))
+            return
+        self._render_check_lifecycle()
+        self._schedule_check(
+            automatic=True,
+            proposal_generation=proposal_generation,
+        )
+
+    def _guard_generated_context(self, generated_context: GeneratedPatchContext) -> bool:
+        """Reject callbacks whose proposal is no longer in the captured SOP network."""
+        try:
+            self._require_main_thread()
+            resolve_guarded_execution_root(
+                generated_context,
+                inspect_current_context=self._classic_current_context_inspector(),
+                resolve_node=hou.node,
+            )
+        except HoudiniContextChangedError as error:
+            self._check_lifecycle.invalidate_for_context_change(str(error))
+            self._render_check_lifecycle()
+            return False
+        except Exception as error:
+            message = "Could not confirm the current Houdini context: %s" % error
+            self._check_lifecycle.invalidate_for_context_change(message)
+            self._set_local_validation(message)
+            self._render_check_lifecycle()
+            return False
+        return True
 
     def _review(self) -> None:
         """Request a manual diagnosis of the exact Bridge-checked PATCH."""
@@ -452,6 +669,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             self._check_lifecycle.record_intent_review_result(
                 display.status_text,
                 passed=display.passed,
+                review_result=display.review_result,
             )
         except (ValueError, json.JSONDecodeError) as error:
             self._set_local_validation("Could not display the Intent Review: %s" % error)
@@ -487,9 +705,13 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
     def _render_check_lifecycle(self) -> None:
         self._sync_action_buttons()
         self.houdini_check_output.setPlainText(self._check_lifecycle.houdini_check_text)
+        self.houdini_validation_output.setPlainText(self._check_lifecycle.auto_validation_text)
         self.intent_review_output.setPlainText(self._check_lifecycle.intent_review_text)
 
     def _action_in_progress(self) -> bool:
+        return self._operation_in_progress() or self._check_lifecycle.auto_validation_active
+
+    def _operation_in_progress(self) -> bool:
         return (
             self._generate_reply is not None
             or self._repair_reply is not None

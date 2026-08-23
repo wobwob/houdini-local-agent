@@ -4,7 +4,12 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from houdini_local_agent.models import AgentResponse, IntentReviewResponse
-from houdini_local_agent.prompts import REVIEW_SYSTEM_PROMPT, REPAIR_SYSTEM_PROMPT, SYSTEM_PROMPT
+from houdini_local_agent.prompts import (
+    INTENT_REPAIR_SYSTEM_PROMPT,
+    REVIEW_SYSTEM_PROMPT,
+    REPAIR_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+)
 from houdini_local_agent.service import (
     GenerateRequest,
     RepairRequest,
@@ -69,6 +74,7 @@ class RepairServiceTests(unittest.TestCase):
         self.assertIn("Insert SCALE_BODY.", arguments["user_prompt"])
         self.assertIn('"path": "SCALE_BODY"', arguments["user_prompt"])
         self.assertIn(check_error, arguments["user_prompt"])
+        self.assertEqual(request.feedback.source, "bridge_check")
 
     def test_generate_endpoint_retains_structured_patch_behavior(self):
         generated_result = AgentResponse.model_validate(
@@ -146,6 +152,100 @@ class ReviewServiceTests(unittest.TestCase):
                 request="Set MOVE_BODY ty to 2.5.",
                 patch=[],
                 houdini_check_passed=False,
+            )
+
+
+class IntentRepairServiceTests(unittest.TestCase):
+    def test_intent_repair_sends_exact_structured_review_and_checked_patch_to_qwen(self):
+        checked_patch = [
+            {
+                "action": "create_node",
+                "id": "scale_body",
+                "name": "SCALE_BODY",
+                "node_type_name": "xform",
+                "parent": None,
+                "position": None,
+            },
+            {
+                "action": "set_parameter",
+                "node": {"ref": "scale_body"},
+                "parameter": "sx",
+                "value": 0.75,
+            },
+        ]
+        review_result = {
+            "passed": False,
+            "summary": "The requested Network Editor placement is missing.",
+            "issues": [
+                {
+                    "category": "missing_requirement",
+                    "message": "SCALE_BODY has position null.",
+                }
+            ],
+        }
+        repaired_result = AgentResponse.model_validate(
+            {
+                "message": "Added the requested position.",
+                "patch": [
+                    {
+                        "action": "create_node",
+                        "id": "scale_body",
+                        "name": "SCALE_BODY",
+                        "node_type_name": "xform",
+                        "position": [4.0, -3.0],
+                    },
+                    {
+                        "action": "set_parameter",
+                        "node": {"ref": "scale_body"},
+                        "parameter": "sx",
+                        "value": 0.75,
+                    },
+                ],
+            }
+        )
+        request = RepairRequest(
+            context="- MOVE_BODY [Sop/xform]\n  Position: 4.0, 0.0",
+            request="Position SCALE_BODY below MOVE_BODY in the Network Editor.",
+            patch=checked_patch,
+            feedback={
+                "source": "intent_review",
+                "houdini_check_passed": True,
+                "intent_review": review_result,
+            },
+        )
+
+        with patch(
+            "houdini_local_agent.service.generate_patch", return_value=repaired_result
+        ) as generate_patch:
+            response = repair(request)
+
+        self.assertEqual(response.result, repaired_result)
+        self.assertEqual(response.semantic_errors, [])
+        self.assertEqual(request.feedback.source, "intent_review")
+        arguments = generate_patch.call_args.kwargs
+        self.assertEqual(arguments["system_prompt"], INTENT_REPAIR_SYSTEM_PROMPT)
+        self.assertIn("The current PATCH passed Houdini Bridge preflight.", arguments["user_prompt"])
+        self.assertIn("Position: 4.0, 0.0", arguments["user_prompt"])
+        self.assertIn('"position": null', arguments["user_prompt"])
+        self.assertIn('"passed": false', arguments["user_prompt"])
+        self.assertIn('"category": "missing_requirement"', arguments["user_prompt"])
+        self.assertIn("SCALE_BODY has position null.", arguments["user_prompt"])
+
+    def test_intent_repair_refuses_a_passing_review(self):
+        with self.assertRaises(ValidationError):
+            RepairRequest(
+                context="MOVE_BODY [Sop/xform]",
+                request="Set MOVE_BODY ty to 2.5.",
+                patch=[],
+                feedback={
+                    "source": "intent_review",
+                    "houdini_check_passed": True,
+                    "intent_review": {
+                        "passed": True,
+                        "summary": "Complete.",
+                        "issues": [],
+                    },
+                },
             )
 
 

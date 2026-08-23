@@ -1,15 +1,17 @@
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, Union
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .models import AgentResponse, IntentReviewResponse, validate_local_semantics
 from .ollama import DEFAULT_MODEL, generate_patch, generate_structured_response
 from .prompts import (
     REPAIR_SYSTEM_PROMPT,
+    INTENT_REPAIR_SYSTEM_PROMPT,
     REVIEW_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     build_repair_user_prompt,
+    build_intent_repair_user_prompt,
     build_review_user_prompt,
 )
 
@@ -32,14 +34,53 @@ class GenerateResponse(BaseModel):
     semantic_errors: list[str] = Field(default_factory=list)
 
 
+class BridgeCheckRepairFeedback(BaseModel):
+    """A real Classic Bridge dry-run diagnosis."""
+
+    source: Literal["bridge_check"]
+    check_error: str
+
+
+class IntentReviewRepairFeedback(BaseModel):
+    """A failed intent/completeness diagnosis for a preflighted PATCH."""
+
+    source: Literal["intent_review"]
+    houdini_check_passed: Literal[True]
+    intent_review: IntentReviewResponse
+
+    @model_validator(mode="after")
+    def require_failed_review(self) -> "IntentReviewRepairFeedback":
+        if self.intent_review.passed:
+            raise ValueError("Intent Review Repair requires a failed Intent Review.")
+        return self
+
+
+RepairFeedback = Annotated[
+    Union[BridgeCheckRepairFeedback, IntentReviewRepairFeedback],
+    Field(discriminator="source"),
+]
+
+
 class RepairRequest(BaseModel):
-    """The exact proposal and Bridge feedback needed for one manual repair."""
+    """One explicit diagnostic source and the exact proposal it must repair."""
 
     context: str
     request: str
     patch: list[dict[str, Any]]
-    check_error: str
+    feedback: RepairFeedback
     model: str = DEFAULT_MODEL
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_legacy_bridge_check_shape(cls, value: Any) -> Any:
+        """Keep prior Bridge-error callers working while exposing one clean API."""
+        if isinstance(value, dict) and "feedback" not in value and "check_error" in value:
+            value = dict(value)
+            value["feedback"] = {
+                "source": "bridge_check",
+                "check_error": value["check_error"],
+            }
+        return value
 
 
 class ReviewRequest(BaseModel):
@@ -86,15 +127,26 @@ USER REQUEST
 
 @app.post("/repair", response_model=GenerateResponse)
 def repair(body: RepairRequest):
-    """Ask the local model to correct a proposal from exact Bridge feedback."""
-    return _request_local_agent(
-        system_prompt=REPAIR_SYSTEM_PROMPT,
-        user_prompt=build_repair_user_prompt(
+    """Ask the local model to correct a proposal from one explicit diagnosis."""
+    if isinstance(body.feedback, BridgeCheckRepairFeedback):
+        system_prompt = REPAIR_SYSTEM_PROMPT
+        user_prompt = build_repair_user_prompt(
             context=body.context,
             request=body.request,
             patch=body.patch,
-            check_error=body.check_error,
-        ),
+            check_error=body.feedback.check_error,
+        )
+    else:
+        system_prompt = INTENT_REPAIR_SYSTEM_PROMPT
+        user_prompt = build_intent_repair_user_prompt(
+            context=body.context,
+            request=body.request,
+            patch=body.patch,
+            intent_review=body.feedback.intent_review,
+        )
+    return _request_local_agent(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
         model=body.model,
     )
 
