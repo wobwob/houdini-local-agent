@@ -1,8 +1,8 @@
 import json
-from typing import Any, Literal, Optional, Union
+from typing import Annotated, Any, Literal, Optional, Union
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
@@ -13,12 +13,19 @@ MODEL = "qwen3.5:9b"
 # Bridge references
 # ------------------------------------------------------------------
 
-class ExistingNode(BaseModel):
-    path: str
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+class ExistingNode(StrictModel):
+    path: str = Field(
+        description="Existing Houdini node path relative to the current SOP network."
+    )
 
 
-class CreatedNode(BaseModel):
-    ref: str
+class CreatedNode(StrictModel):
+    ref: str = Field(
+        description="ID of a node created earlier in this same PATCH."
+    )
 
 
 NodeRef = Union[ExistingNode, CreatedNode]
@@ -31,28 +38,39 @@ NodeRef = Union[ExistingNode, CreatedNode]
 # It already permits normal editing of existing Houdini networks.
 # ------------------------------------------------------------------
 
-class CreateNode(BaseModel):
+class CreateNode(StrictModel):
     action: Literal["create_node"]
-    id: Optional[str] = None
-    node_type_name: str
+    id: Optional[str] = Field(
+        default=None,
+        description="Symbolic ID used to reference this newly created node later in the PATCH.",
+    )
+    node_type_name: str = Field(
+        description="Real Houdini SOP operator type name, for example box, xform, null, tube."
+    )
     name: Optional[str] = None
     position: Optional[list[float]] = None
     parent: Optional[NodeRef] = None
 
 
-class DeleteNode(BaseModel):
+class DeleteNode(StrictModel):
     action: Literal["delete_node"]
     node: NodeRef
 
 
-class SetParameter(BaseModel):
+class SetParameter(StrictModel):
     action: Literal["set_parameter"]
-    node: NodeRef
-    parameter: str
-    value: Any
+    node: NodeRef = Field(
+        description="The existing or newly created Houdini node to modify."
+    )
+    parameter: str = Field(
+        description="Exact Houdini internal parameter name, for example tx, ty, height, scale."
+    )
+    value: Any = Field(
+        description="New static value for the Houdini parameter."
+    )
 
 
-class SetExpression(BaseModel):
+class SetExpression(StrictModel):
     action: Literal["set_expression"]
     node: NodeRef
     parameter: str
@@ -60,7 +78,7 @@ class SetExpression(BaseModel):
     language: Optional[str] = None
 
 
-class ConnectNodes(BaseModel):
+class ConnectNodes(StrictModel):
     action: Literal["connect_nodes"]
     source: NodeRef
     target: NodeRef
@@ -69,83 +87,119 @@ class ConnectNodes(BaseModel):
     replace_existing: bool = False
 
 
-class DisconnectInput(BaseModel):
+class DisconnectInput(StrictModel):
     action: Literal["disconnect_input"]
     target: NodeRef
     input_index: int = 0
 
 
-class SetNodePosition(BaseModel):
+class SetNodePosition(StrictModel):
     action: Literal["set_node_position"]
     node: NodeRef
     position: list[float]
 
 
-class SetNodeComment(BaseModel):
+class SetNodeComment(StrictModel):
     action: Literal["set_node_comment"]
     node: NodeRef
-    comment: str
+    comment: str = Field(
+        description=(
+            "Documentation only. Changes the node comment and does NOT modify "
+            "geometry, parameters, connections, or behavior. Use only when "
+            "documentation is explicitly requested or enabled by preferences."
+        )
+    )
 
 
-class SetDisplayFlag(BaseModel):
+class SetDisplayFlag(StrictModel):
     action: Literal["set_display_flag"]
     node: NodeRef
     enabled: bool
 
 
-class SetRenderFlag(BaseModel):
+class SetRenderFlag(StrictModel):
     action: Literal["set_render_flag"]
     node: NodeRef
     enabled: bool
 
 
-Operation = Union[
-    CreateNode,
-    DeleteNode,
-    SetParameter,
-    SetExpression,
-    ConnectNodes,
-    DisconnectInput,
-    SetNodePosition,
-    SetNodeComment,
-    SetDisplayFlag,
-    SetRenderFlag,
+Operation = Annotated[
+    Union[
+        CreateNode,
+        DeleteNode,
+        SetParameter,
+        SetExpression,
+        ConnectNodes,
+        DisconnectInput,
+        SetNodePosition,
+        SetNodeComment,
+        SetDisplayFlag,
+        SetRenderFlag,
+    ],
+    Field(discriminator="action"),
 ]
 
 
-class AgentResponse(BaseModel):
+class AgentResponse(StrictModel):
     message: str
     patch: list[Operation]
-    warnings: list[str] = []
+    warnings: list[str] = Field(default_factory=list)
 
 
 SYSTEM_PROMPT = """
 You are a procedural-modeling planner for SideFX Houdini.
 
-You do NOT execute Python, shell commands, HOM, or arbitrary code.
-You produce Houdini Chat Bridge PATCH operations.
+You produce executable Houdini Chat Bridge PATCH operations.
 
-IMPORTANT PATCH RULES:
+Your primary responsibility is to make the requested Houdini network change
+correctly and minimally.
 
-- Existing Houdini nodes use:
-    {"path": "NODE_NAME"}
+GENERAL RULES
 
-- Nodes created earlier in the same PATCH use:
-    {"ref": "id"}
+- Perform the user's requested functional change.
+- Do not substitute documentation, comments, notes, renaming, or layout changes
+  for a requested geometry/network/parameter change.
+- Do not perform unrelated cleanup or decoration.
+- Prefer modifying existing nodes when the requested network already contains
+  the required node.
+- Do not duplicate existing functionality unnecessarily.
+- Deleting or rewiring existing nodes is allowed when it is the appropriate
+  way to satisfy the request.
+- Prefer simple SOP-based procedural solutions.
 
-- Do not invent action names.
-- Do not invent wrapper structures around PATCH operations.
-- Do not use absolute /obj/geo1 paths.
-- Work inside the supplied current SOP context.
-- Prefer modifying/reusing existing nodes when appropriate instead of
-  duplicating the network.
-- Rewiring existing inputs is normal and allowed.
-- If connect_nodes should replace an occupied target input, set:
-    "replace_existing": true
-- Deleting obsolete nodes is allowed when the requested change requires it.
-- Prefer simple SOP solutions.
-- Produce readable procedural networks.
-- Do not create unnecessary nodes.
+PATCH RULES
+
+Existing Houdini nodes:
+  {"path": "NODE_NAME"}
+
+Nodes created earlier in the same PATCH:
+  {"ref": "id"}
+
+Use only actions available in the supplied JSON schema.
+
+Use set_parameter when the request is to change a static parameter value.
+
+Use set_expression only when an expression is actually required.
+
+Use set_node_comment only for documentation. A comment never counts as
+performing a parameter, geometry, connection, or modeling change.
+
+When connect_nodes targets an already occupied input and replacement is
+intentional:
+  "replace_existing": true
+
+Do not invent Houdini operator names.
+Use real SOP operator names such as:
+  box
+  xform
+  null
+  tube
+  merge
+  copytopoints
+
+Do not hard-code /obj/geo1.
+
+Produce the smallest PATCH that completely satisfies the user's request.
 """
 
 
