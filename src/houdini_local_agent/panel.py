@@ -31,10 +31,10 @@ from .presentation import (
     build_generation_display,
     build_houdini_check_display,
     build_intent_review_display,
-    format_health_status,
     format_service_indicator,
     service_unavailable_message,
 )
+from .service_manager import ServiceStatus, get_local_agent_service_manager
 
 
 def create_panel() -> QtWidgets.QWidget:
@@ -50,7 +50,6 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.setObjectName("houdini_local_agent_experimental_panel")
         self.setProperty("houdiniStyle", True)
         self._network_manager = QtNetwork.QNetworkAccessManager(self)
-        self._health_reply: QtNetwork.QNetworkReply | None = None
         self._generate_reply: QtNetwork.QNetworkReply | None = None
         self._repair_reply: QtNetwork.QNetworkReply | None = None
         self._review_reply: QtNetwork.QNetworkReply | None = None
@@ -60,9 +59,12 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._service_model: str | None = None
         self._service_available = False
         self._service_state = "unknown"
+        self._service_manager = get_local_agent_service_manager()
         self._build_ui()
         self._render_check_lifecycle()
-        self._check_health()
+        self._service_manager.status_changed.connect(self._handle_service_status)
+        self._handle_service_status(self._service_manager.status)
+        self._service_manager.refresh_health()
 
     def _build_ui(self) -> None:
         root_layout = QtWidgets.QVBoxLayout(self)
@@ -93,7 +95,18 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.agent_status_label = QtWidgets.QLabel()
         self.agent_status_label.setTextFormat(QtCore.Qt.TextFormat.RichText)
         self.agent_status_label.setWordWrap(True)
-        layout.addWidget(self.agent_status_label)
+        service_layout = QtWidgets.QHBoxLayout()
+        service_layout.addWidget(self.agent_status_label, 1)
+        self.start_service_button = QtWidgets.QPushButton("Start Service")
+        self.start_service_button.setAutoDefault(False)
+        self.start_service_button.setEnabled(False)
+        service_layout.addWidget(self.start_service_button)
+        self.stop_service_button = QtWidgets.QPushButton("Stop Service")
+        self.stop_service_button.setAutoDefault(False)
+        self.stop_service_button.setVisible(False)
+        self.stop_service_button.setEnabled(False)
+        service_layout.addWidget(self.stop_service_button)
+        layout.addLayout(service_layout)
         self._set_service_indicator("unknown", "Checking Local Agent…")
 
         context_group = QtWidgets.QGroupBox("Context")
@@ -181,6 +194,14 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.diagnostics_summary.setWordWrap(True)
         diagnostics_layout.addWidget(self.diagnostics_summary)
 
+        service_group = QtWidgets.QGroupBox("Service")
+        service_layout = QtWidgets.QVBoxLayout(service_group)
+        self.service_diagnostics_output = QtWidgets.QPlainTextEdit()
+        self.service_diagnostics_output.setReadOnly(True)
+        self.service_diagnostics_output.setMinimumHeight(80)
+        service_layout.addWidget(self.service_diagnostics_output)
+        diagnostics_layout.addWidget(service_group)
+
         validation_group = QtWidgets.QGroupBox("Local Validation")
         validation_layout = QtWidgets.QVBoxLayout(validation_group)
         self.local_validation_output = QtWidgets.QPlainTextEdit()
@@ -256,6 +277,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.review_button.clicked.connect(self._review)
         self.execute_button.clicked.connect(self._schedule_execute)
         self.diagnostics_toggle.toggled.connect(self._toggle_diagnostics)
+        self.start_service_button.clicked.connect(self._start_service)
+        self.stop_service_button.clicked.connect(self._stop_service)
 
     def _toggle_diagnostics(self, expanded: bool) -> None:
         self.diagnostics_content.setVisible(expanded)
@@ -273,51 +296,80 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._set_service_indicator("ready", "Local Agent ready — %s" % model)
 
     def _set_service_unavailable(self) -> None:
-        self._service_available = False
-        self._service_model = None
-        self._service_state = "unavailable"
-        self._set_service_indicator("unavailable", "Local Agent unavailable")
+        self._service_manager.report_service_unavailable(service_unavailable_message())
 
     def _set_service_busy(self) -> None:
         model = " — %s" % self._service_model if self._service_model else ""
-        self._service_state = "busy"
         self._set_service_indicator("busy", "Local Agent working%s" % model)
 
     def _restore_service_indicator(self) -> None:
-        if self._service_available and self._service_model:
+        if self._service_state == "starting":
+            self._set_service_indicator("busy", "Starting Local Agent…")
+        elif self._service_state == "stopping":
+            self._set_service_indicator("busy", "Stopping Local Agent…")
+        elif self._service_state == "stopped":
+            self._set_service_indicator("unknown", "Local Agent stopped")
+        elif self._service_available and self._service_model:
             self._set_service_ready(self._service_model)
-        elif self._service_state == "unavailable":
-            self._set_service_unavailable()
+        elif self._service_state in {"unavailable", "conflict"}:
+            self._set_service_indicator("unavailable", "Local Agent unavailable")
         else:
-            self._service_state = "unknown"
-            self._set_service_indicator("unknown", "Local Agent status unknown")
+            self._set_service_indicator("unknown", "Checking Local Agent…")
 
-    def _check_health(self) -> None:
-        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/health" % LOCAL_AGENT_URL))
-        reply = self._network_manager.get(request)
-        self._health_reply = reply
-        reply.finished.connect(lambda: self._handle_health_reply(reply))
+    def _handle_service_status(self, status: ServiceStatus) -> None:
+        """Render the one shared session service state without changing proposal state."""
+        self._service_state = status.state
+        self._service_model = status.model
+        self._service_available = status.state == "ready"
+        self.service_diagnostics_output.setPlainText(status.diagnostics)
+        self.start_service_button.setVisible(
+            status.state in {"unavailable", "stopped", "starting", "conflict"}
+        )
+        self.start_service_button.setText(
+            "Starting…" if status.state == "starting" else "Start Service"
+        )
+        self.start_service_button.setEnabled(status.state in {"unavailable", "stopped"})
+        self.stop_service_button.setVisible(
+            status.state == "ready" and status.owned_by_session
+        )
+        self.stop_service_button.setEnabled(
+            status.state == "ready" and status.owned_by_session
+        )
+        if not self._operation_in_progress():
+            if status.state == "ready" and status.model:
+                self._set_service_ready(status.model)
+            elif status.state == "starting":
+                self._set_service_indicator("busy", "Starting Local Agent…")
+            elif status.state == "stopping":
+                self._set_service_indicator("busy", "Stopping Local Agent…")
+            elif status.state == "stopped":
+                self._set_service_indicator("unknown", "Local Agent stopped")
+            elif status.state == "conflict":
+                self._set_service_indicator("unavailable", status.message)
+            elif status.state == "unavailable":
+                self._set_service_indicator("unavailable", status.message)
+            else:
+                self._set_service_indicator("unknown", status.message)
+        self._sync_action_buttons()
 
-    def _handle_health_reply(self, reply: QtNetwork.QNetworkReply) -> None:
-        try:
-            if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
-                self._set_service_unavailable()
-                return
-            if _http_status(reply) != 200:
-                self._set_service_unavailable()
-                return
-            payload = _json_reply(reply)
-            ready_text = format_health_status(payload)
-            model = ready_text.rsplit(" — ", 1)[-1]
-            self._set_service_ready(model)
-        except (ValueError, json.JSONDecodeError):
-            self._set_service_unavailable()
-        finally:
-            self._health_reply = None
-            reply.deleteLater()
+    def _start_service(self) -> None:
+        """Explicitly request the fixed session-owned Local Agent service launch."""
+        if self._action_in_progress():
+            return
+        self._service_manager.start_service()
+
+    def _stop_service(self) -> None:
+        """Explicitly stop only the Local Agent process owned by this session."""
+        if self._action_in_progress():
+            return
+        self._service_manager.stop_service()
 
     def _generate(self) -> None:
-        if self._action_in_progress():
+        if self._action_in_progress() or not self._service_available:
+            if not self._service_available:
+                self._set_local_validation(
+                    "Start the Local Agent service and wait for its health check before generating."
+                )
             return
         request_text = self.request_editor.toPlainText().strip()
         if not request_text:
@@ -1111,7 +1163,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
 
     def _sync_action_buttons(self) -> None:
         busy = self._action_in_progress()
-        self.generate_button.setEnabled(not busy)
+        self.generate_button.setEnabled(not busy and self._service_available)
         self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
         self.repair_button.setEnabled(not busy and self._check_lifecycle.can_repair)
         self.review_button.setEnabled(not busy and self._check_lifecycle.can_review)
