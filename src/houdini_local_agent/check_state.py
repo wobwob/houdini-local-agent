@@ -45,6 +45,12 @@ class CheckLifecycle:
     review_in_progress: bool = False
     intent_review_text: str = "Not run"
     intent_review_passed: bool | None = None
+    proposal_revision: int = 0
+    checked_revision: int | None = None
+    reviewed_revision: int | None = None
+    execution_in_progress: bool = False
+    execution_attempted: bool = False
+    execution_text: str = "Not run"
 
     @property
     def can_check(self) -> bool:
@@ -52,6 +58,7 @@ class CheckLifecycle:
             self.patch is not None
             and self.generated_context is not None
             and not self.local_semantic_errors
+            and not self.execution_attempted
         )
 
     @property
@@ -81,6 +88,22 @@ class CheckLifecycle:
         )
 
     @property
+    def can_execute(self) -> bool:
+        """Whether this exact proposal has both current execution authorizations."""
+        return (
+            self.can_check
+            and not self.execution_in_progress
+            and not self.repair_in_progress
+            and not self.review_in_progress
+            and not self.auto_validation_active
+            and self.houdini_check_passed
+            and self.latest_check_error is None
+            and self.intent_review_passed is True
+            and self.checked_revision == self.proposal_revision
+            and self.reviewed_revision == self.proposal_revision
+        )
+
+    @property
     def can_auto_bridge_repair(self) -> bool:
         return (
             self.auto_validation_active
@@ -92,6 +115,7 @@ class CheckLifecycle:
 
     def begin_generation(self) -> None:
         """Clear the prior proposal and Check result before a new request."""
+        self.proposal_revision += 1
         self.patch = None
         self.generated_context = None
         self.original_context = None
@@ -108,6 +132,10 @@ class CheckLifecycle:
         self.repair_in_progress = False
         self.houdini_check_text = "Not run"
         self.houdini_check_passed = False
+        self.checked_revision = None
+        self.execution_in_progress = False
+        self.execution_attempted = False
+        self.execution_text = "Not run"
         self._reset_intent_review()
 
     def record_generated_patch(
@@ -129,6 +157,10 @@ class CheckLifecycle:
         self.local_semantic_errors = list(semantic_errors or [])
         self.houdini_check_text = "Not run"
         self.houdini_check_passed = False
+        self.checked_revision = None
+        self.execution_in_progress = False
+        self.execution_attempted = False
+        self.execution_text = "Not run"
         self._reset_intent_review()
 
     def start_auto_bridge_validation(self, *, origin: str) -> None:
@@ -210,6 +242,7 @@ class CheckLifecycle:
         self.latest_check_error = None
         self.repair_feedback = None
         self.houdini_check_passed = False
+        self.checked_revision = None
         self._reset_intent_review()
 
     def record_check_result(self, text: str, *, passed: bool) -> None:
@@ -218,6 +251,7 @@ class CheckLifecycle:
             None if passed else RepairFeedback(source="bridge_check", payload=text)
         )
         self.houdini_check_passed = passed
+        self.checked_revision = self.proposal_revision if passed else None
         self._reset_intent_review()
         if not passed and self.repair_attempts >= MAX_MANUAL_REPAIR_ATTEMPTS:
             self.houdini_check_text = "%s\n\n%s" % (text, REPAIR_LIMIT_MESSAGE)
@@ -242,12 +276,14 @@ class CheckLifecycle:
         if self.generated_context is None or self.original_context is None or self.original_request is None:
             raise RuntimeError("Cannot store a repaired PATCH without original proposal context.")
         self.patch = patch
+        self.proposal_revision += 1
         self.latest_check_error = None
         self.repair_feedback = None
         self.local_semantic_errors = list(semantic_errors or [])
         self.repair_in_progress = False
         self.houdini_check_text = "Not run"
         self.houdini_check_passed = False
+        self.checked_revision = None
         self._reset_intent_review()
 
     def finish_repair_request(self) -> None:
@@ -259,6 +295,8 @@ class CheckLifecycle:
         """Mark one user-initiated intent review as in progress."""
         if not self.can_review:
             raise RuntimeError("The current PATCH is not eligible for Intent Review.")
+        # A new review request supersedes any prior approval until it returns.
+        self._reset_intent_review()
         self.review_in_progress = True
 
     def record_intent_review_result(
@@ -270,6 +308,7 @@ class CheckLifecycle:
     ) -> None:
         self.intent_review_text = text
         self.intent_review_passed = passed
+        self.reviewed_revision = self.proposal_revision if passed else None
         self.review_in_progress = False
         self.repair_feedback = (
             None
@@ -294,9 +333,59 @@ class CheckLifecycle:
         self.repair_in_progress = False
         self.houdini_check_text = text
         self.houdini_check_passed = False
+        self.checked_revision = None
         self.auto_validation_active = False
         self.auto_validation_events = [text]
         self.auto_validation_text = "HOUDINI VALIDATION\n\n%s" % text
+        self.last_auto_bridge_error = None
+        self.execution_in_progress = False
+        self.execution_attempted = False
+        self.execution_text = "Not run"
+        self._reset_intent_review()
+
+    def begin_execution(self) -> int:
+        """Reserve one explicit, current proposal for the manual Execute flow."""
+        if not self.can_execute:
+            raise RuntimeError("The current PATCH is not eligible for Execute.")
+        self.execution_in_progress = True
+        self.execution_text = "Running final Classic Bridge preflight…"
+        return self.proposal_revision
+
+    def is_current_execution(self, proposal_revision: int) -> bool:
+        """Reject a queued Execute callback after proposal state has changed."""
+        return (
+            self.execution_in_progress
+            and not self.execution_attempted
+            and self.proposal_revision == proposal_revision
+            and self.patch is not None
+        )
+
+    def record_execution_preflight_failure(self, text: str) -> None:
+        """Abort before mutation and expose the normal manual Bridge Repair path."""
+        self.execution_in_progress = False
+        self.execution_text = "FINAL PRE-EXECUTION CHECK\n\n%s" % text
+        self.record_check_result(text, passed=False)
+
+    def record_execution_success(self, text: str) -> None:
+        """Enter a terminal state after Classic Bridge has applied the PATCH."""
+        self._record_execution_terminal(text)
+
+    def record_execution_failure(self, text: str) -> None:
+        """Enter a terminal state after a non-atomic Classic Bridge failure."""
+        self._record_execution_terminal(text)
+
+    def _record_execution_terminal(self, text: str) -> None:
+        self.execution_in_progress = False
+        self.execution_attempted = True
+        self.execution_text = text
+        self.latest_check_error = None
+        self.repair_feedback = None
+        self.houdini_check_passed = False
+        self.checked_revision = None
+        self.houdini_check_text = "Authorization invalidated after execution. Generate a new PATCH."
+        self.auto_validation_active = False
+        self.auto_validation_events = ["Execution is terminal for this proposal."]
+        self.auto_validation_text = "HOUDINI VALIDATION\n\nExecution is terminal for this proposal."
         self.last_auto_bridge_error = None
         self._reset_intent_review()
 
@@ -304,6 +393,7 @@ class CheckLifecycle:
         self.review_in_progress = False
         self.intent_review_text = "Not run"
         self.intent_review_passed = None
+        self.reviewed_revision = None
 
     def _append_repair_limit_message(self) -> None:
         if self.repair_attempts < MAX_MANUAL_REPAIR_ATTEMPTS or self.repair_feedback is None:

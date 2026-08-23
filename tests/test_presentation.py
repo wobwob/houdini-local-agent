@@ -1,6 +1,7 @@
 import unittest
 
 from houdini_local_agent.presentation import (
+    build_execution_display,
     build_generation_display,
     build_houdini_check_display,
     build_intent_review_display,
@@ -76,6 +77,42 @@ class PresentationTests(unittest.TestCase):
         self.assertFalse(display.passed)
         self.assertIn("Operation 2 (set_parameter)", display.status_text)
         self.assertIn("uniform_scale", display.status_text)
+
+    def test_formats_actual_successful_execution_result(self):
+        display = build_execution_display(
+            {
+                "success": True,
+                "operations_completed": [
+                    {"action": "create_node"},
+                    {"action": "set_parameter"},
+                ],
+            }
+        )
+
+        self.assertTrue(display.passed)
+        self.assertIn("EXECUTION", display.status_text)
+        self.assertIn("Executed 2 operation(s).", display.status_text)
+
+    def test_execution_failure_preserves_bridge_error_and_partial_change_warning(self):
+        display = build_execution_display(
+            {
+                "success": False,
+                "operations_completed": [{"action": "create_node"}],
+                "errors": [
+                    {
+                        "operation_index": 1,
+                        "action": "set_parameter",
+                        "message": "Parameter is locked.",
+                    }
+                ],
+            }
+        )
+
+        self.assertFalse(display.passed)
+        self.assertIn("Execution failed", display.status_text)
+        self.assertIn("partially modified", display.status_text)
+        self.assertIn("Operation 2 (set_parameter)", display.status_text)
+        self.assertIn("Parameter is locked.", display.status_text)
 
     def test_formats_a_passing_intent_review(self):
         display = build_intent_review_display(

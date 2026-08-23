@@ -4,16 +4,20 @@ from pathlib import Path
 
 PANEL_PATH = Path(__file__).parents[1] / "src" / "houdini_local_agent" / "panel.py"
 STATE_PATH = Path(__file__).parents[1] / "src" / "houdini_local_agent" / "check_state.py"
+BRIDGE_CHECK_PATH = Path(__file__).parents[1] / "src" / "houdini_local_agent" / "bridge_check.py"
 
 
 class PanelSafetyTests(unittest.TestCase):
-    def test_panel_has_no_execute_button_or_hom_mutation_calls(self):
+    def test_panel_has_only_explicit_manual_execute_and_no_hom_mutation_calls(self):
         source = PANEL_PATH.read_text(encoding="utf-8")
+        bridge_source = BRIDGE_CHECK_PATH.read_text(encoding="utf-8")
 
-        self.assertNotIn('QPushButton("Execute")', source)
+        self.assertIn('QPushButton("Execute")', source)
         self.assertIn('QPushButton("Repair")', source)
         self.assertIn('QPushButton("Review")', source)
         self.assertNotIn("dry_run=False", source)
+        self.assertEqual(source.count("self.execute_button.clicked.connect(self._schedule_execute)"), 1)
+        self.assertIn("run_manual_execute(", source)
         self.assertEqual(source.count("self.check_button.clicked.connect(self._schedule_check)"), 1)
         self.assertNotIn(".click()", source)
         self.assertEqual(source.count("self.review_button.clicked.connect(self._review)"), 1)
@@ -29,6 +33,22 @@ class PanelSafetyTests(unittest.TestCase):
             "setParmTemplateGroup(",
         ):
             self.assertNotIn(mutation_call, source)
+
+        self.assertEqual(bridge_source.count("dry_run=False"), 1)
+        self.assertIn("def run_manual_execute(", bridge_source)
+        self.assertIn("if preflight_result.get(\"success\") is not True:", bridge_source)
+
+    def test_execute_flow_does_not_make_a_local_agent_service_request(self):
+        source = PANEL_PATH.read_text(encoding="utf-8")
+        execute_flow = source.split("    def _run_execute", 1)[1].split(
+            "    def _repair", 1
+        )[0]
+
+        self.assertIn("run_manual_execute(", execute_flow)
+        self.assertNotIn("QNetwork", execute_flow)
+        self.assertNotIn("LOCAL_AGENT_URL", execute_flow)
+        self.assertNotIn("self._review(", execute_flow)
+        self.assertNotIn("self._start_repair(", execute_flow)
 
     def test_panel_uses_explicit_auto_validation_and_generation_guards(self):
         source = PANEL_PATH.read_text(encoding="utf-8")

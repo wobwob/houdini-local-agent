@@ -8,9 +8,14 @@ from typing import Any
 
 
 CHECK_LABEL = "Houdini Local Agent experimental Check"
+EXECUTE_LABEL = "Houdini Local Agent Execute"
 CONTEXT_CHANGED_MESSAGE = (
     "The Houdini context changed since this PATCH was generated. "
     "Generate a new PATCH before checking, repairing, or reviewing it."
+)
+EXECUTION_CONTEXT_CHANGED_MESSAGE = (
+    "The Houdini context changed since this PATCH was generated. "
+    "Generate a new PATCH before executing it."
 )
 
 
@@ -23,6 +28,14 @@ class GeneratedPatchContext:
     """The current SOP network identity captured when Generate was pressed."""
 
     network_path: str
+
+
+@dataclass(frozen=True)
+class ManualExecutionResult:
+    """The final dry-run and, only when it passes, real Bridge execution result."""
+
+    preflight_result: dict[str, Any]
+    execution_result: dict[str, Any] | None
 
 
 def capture_generated_patch_context(
@@ -65,6 +78,43 @@ def run_bridge_check(
     Houdini action dispatch can occur.
     """
     return execute_operations(parent, patch, label=CHECK_LABEL, dry_run=True)
+
+
+def run_manual_execute(
+    *,
+    patch: list[Any],
+    resolve_execution_root: Callable[[], Any],
+    execute_operations: Callable[..., dict[str, Any]],
+) -> ManualExecutionResult:
+    """Run the explicit final Check, then one Classic Bridge Execute if it passes.
+
+    The caller must invoke this only from a deliberate user Execute action.
+    It resolves the guarded SOP root separately before dry-run and mutation so
+    a context change in between cannot redirect the PATCH.  The exact PATCH
+    object is deliberately forwarded unchanged to both Classic Bridge calls.
+    This is not a full same-container scene fingerprint: a fresh preflight can
+    still miss semantic staleness that remains valid to Classic Bridge.
+    """
+    preflight_result = run_bridge_check(
+        parent=resolve_execution_root(),
+        patch=patch,
+        execute_operations=execute_operations,
+    )
+    if preflight_result.get("success") is not True:
+        return ManualExecutionResult(
+            preflight_result=preflight_result,
+            execution_result=None,
+        )
+    execution_result = execute_operations(
+        resolve_execution_root(),
+        patch,
+        label=EXECUTE_LABEL,
+        dry_run=False,
+    )
+    return ManualExecutionResult(
+        preflight_result=preflight_result,
+        execution_result=execution_result,
+    )
 
 
 def _current_network_path(context: Mapping[str, Any]) -> str:

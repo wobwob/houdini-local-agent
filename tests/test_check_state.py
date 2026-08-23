@@ -36,6 +36,16 @@ class CheckLifecycleTests(unittest.TestCase):
         self._record_generated_patch(lifecycle, patch)
         lifecycle.start_auto_bridge_validation(origin="generated")
 
+    def _authorize_execution(self, lifecycle, patch=None):
+        self._record_generated_patch(lifecycle, patch)
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+        lifecycle.begin_review()
+        lifecycle.record_intent_review_result(
+            "INTENT REVIEW\n\n✓ Passed",
+            passed=True,
+            review_result={"passed": True, "summary": "Complete.", "issues": []},
+        )
+
     def test_check_is_disabled_until_a_patch_is_generated(self):
         lifecycle = CheckLifecycle()
 
@@ -438,6 +448,131 @@ class CheckLifecycleTests(unittest.TestCase):
         self.assertTrue(lifecycle.auto_validation_active)
         self.assertFalse(lifecycle.can_review)
         self.assertIn("Manual Repair generated", lifecycle.auto_validation_text)
+
+    def test_execute_is_disabled_initially_and_after_check_only(self):
+        lifecycle = CheckLifecycle()
+
+        self.assertFalse(lifecycle.can_execute)
+        self._record_generated_patch(lifecycle)
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+
+        self.assertFalse(lifecycle.can_execute)
+
+    def test_current_review_pass_enables_execute(self):
+        lifecycle = CheckLifecycle()
+
+        self._authorize_execution(lifecycle)
+
+        self.assertTrue(lifecycle.can_execute)
+
+    def test_review_failure_keeps_execute_disabled(self):
+        lifecycle = CheckLifecycle()
+        self._record_generated_patch(lifecycle)
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+        lifecycle.begin_review()
+        lifecycle.record_intent_review_result(
+            "INTENT REVIEW\n\n✗ Issues found",
+            passed=False,
+            review_result=self._failed_review_result(),
+        )
+
+        self.assertFalse(lifecycle.can_execute)
+
+    def test_repair_and_generation_invalidate_execute(self):
+        lifecycle = CheckLifecycle()
+        self._authorize_execution(lifecycle, [{"action": "old"}])
+        self.assertTrue(lifecycle.can_execute)
+
+        lifecycle.record_check_result("✗ PREFLIGHT FAILED", passed=False)
+        lifecycle.begin_repair()
+        lifecycle.record_repaired_patch([{"action": "new"}])
+
+        self.assertFalse(lifecycle.can_execute)
+        self._authorize_execution(lifecycle)
+        self.assertTrue(lifecycle.can_execute)
+        lifecycle.begin_generation()
+        self.assertFalse(lifecycle.can_execute)
+
+    def test_check_rerun_and_context_change_invalidate_execute(self):
+        lifecycle = CheckLifecycle()
+        self._authorize_execution(lifecycle)
+
+        lifecycle.begin_review()
+        self.assertFalse(lifecycle.can_execute)
+        lifecycle.record_intent_review_result(
+            "INTENT REVIEW\n\n✓ Passed",
+            passed=True,
+            review_result={"passed": True, "summary": "Complete.", "issues": []},
+        )
+        self.assertTrue(lifecycle.can_execute)
+        lifecycle.begin_check()
+        self.assertFalse(lifecycle.can_execute)
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+        lifecycle.begin_review()
+        lifecycle.record_intent_review_result(
+            "INTENT REVIEW\n\n✓ Passed",
+            passed=True,
+            review_result={"passed": True, "summary": "Complete.", "issues": []},
+        )
+        self.assertTrue(lifecycle.can_execute)
+        lifecycle.invalidate_for_context_change("The Houdini context changed.")
+
+        self.assertFalse(lifecycle.can_execute)
+
+    def test_replaced_proposal_cannot_use_prior_authorization(self):
+        lifecycle = CheckLifecycle()
+        self._authorize_execution(lifecycle, [{"action": "old"}])
+        authorized_revision = lifecycle.proposal_revision
+
+        lifecycle.record_repaired_patch([{"action": "replacement"}])
+
+        self.assertGreater(lifecycle.proposal_revision, authorized_revision)
+        self.assertFalse(lifecycle.can_execute)
+        self.assertIsNone(lifecycle.checked_revision)
+        self.assertIsNone(lifecycle.reviewed_revision)
+
+    def test_final_preflight_failure_invalidates_review_and_enables_manual_repair(self):
+        lifecycle = CheckLifecycle()
+        self._authorize_execution(lifecycle)
+        lifecycle.begin_execution()
+
+        lifecycle.record_execution_preflight_failure("✗ PREFLIGHT FAILED\n\nOperation 2: missing node")
+
+        self.assertFalse(lifecycle.can_execute)
+        self.assertFalse(lifecycle.houdini_check_passed)
+        self.assertIsNone(lifecycle.intent_review_passed)
+        self.assertTrue(lifecycle.can_repair)
+        self.assertIn("FINAL PRE-EXECUTION CHECK", lifecycle.execution_text)
+
+    def test_successful_execution_is_terminal_and_cannot_repeat(self):
+        lifecycle = CheckLifecycle()
+        self._authorize_execution(lifecycle)
+        revision = lifecycle.begin_execution()
+
+        self.assertTrue(lifecycle.is_current_execution(revision))
+        self.assertFalse(lifecycle.can_execute)
+        lifecycle.record_execution_success("EXECUTION\n\n✓ Executed 6 operation(s).")
+
+        self.assertTrue(lifecycle.execution_attempted)
+        self.assertFalse(lifecycle.can_execute)
+        self.assertFalse(lifecycle.can_check)
+        self.assertFalse(lifecycle.can_review)
+        self.assertFalse(lifecycle.can_repair)
+        with self.assertRaisesRegex(RuntimeError, "not eligible for Execute"):
+            lifecycle.begin_execution()
+
+    def test_execution_failure_is_terminal_without_auto_repair_or_retry(self):
+        lifecycle = CheckLifecycle()
+        self._authorize_execution(lifecycle)
+        lifecycle.begin_execution()
+
+        lifecycle.record_execution_failure("EXECUTION\n\n✗ Execution failed\n\nRuntime error")
+
+        self.assertTrue(lifecycle.execution_attempted)
+        self.assertFalse(lifecycle.can_execute)
+        self.assertFalse(lifecycle.can_auto_bridge_repair)
+        self.assertFalse(lifecycle.auto_validation_active)
+        self.assertFalse(lifecycle.can_repair)
 
 
 if __name__ == "__main__":

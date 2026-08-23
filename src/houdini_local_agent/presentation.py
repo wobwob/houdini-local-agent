@@ -39,6 +39,14 @@ class IntentReviewDisplay:
     review_result: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class ExecutionDisplay:
+    """The actual structured result returned by Classic Bridge execution."""
+
+    status_text: str
+    passed: bool
+
+
 def format_health_status(payload: object) -> str:
     """Return a concise Local Agent health label from a decoded response."""
     if not isinstance(payload, Mapping):
@@ -126,6 +134,40 @@ def build_houdini_check_display(result: object) -> HoudiniCheckDisplay:
             heading += " (%s)" % action
         lines.extend([heading + ":", str(message), ""])
     return HoudiniCheckDisplay(status_text="\n".join(lines).rstrip(), passed=False)
+
+
+def build_execution_display(result: object) -> ExecutionDisplay:
+    """Format a compact, truthful status from Classic Bridge's execute result."""
+    if not isinstance(result, Mapping):
+        raise ValueError("Houdini Execute result must be a structured object.")
+    completed = result.get("operations_completed")
+    completed_count = len(completed) if isinstance(completed, list) else 0
+    if result.get("success") is True:
+        return ExecutionDisplay(
+            status_text="EXECUTION\n\n✓ Executed %d operation(s)." % completed_count,
+            passed=True,
+        )
+
+    errors = result.get("errors")
+    if not isinstance(errors, list) or not errors:
+        raise ValueError("Houdini Execute returned no success state or error details.")
+    lines = ["EXECUTION", "", "✗ Execution failed", ""]
+    partial_note = "Classic Bridge may have partially modified the scene before failure."
+    if completed_count:
+        partial_note += " It reported %d completed operation(s)." % completed_count
+    lines.extend([partial_note + " Use normal Houdini Undo as appropriate.", ""])
+    for error in errors:
+        if not isinstance(error, Mapping):
+            lines.append("- %s" % error)
+            continue
+        operation_index = error.get("operation_index")
+        action = error.get("action")
+        message = error.get("message") or "Unknown execution error."
+        heading = "Operation %d" % (operation_index + 1) if isinstance(operation_index, int) else "Execute"
+        if isinstance(action, str):
+            heading += " (%s)" % action
+        lines.extend([heading + ":", str(message), ""])
+    return ExecutionDisplay(status_text="\n".join(lines).rstrip(), passed=False)
 
 
 def build_intent_review_display(payload: object) -> IntentReviewDisplay:
