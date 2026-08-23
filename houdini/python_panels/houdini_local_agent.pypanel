@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<pythonPanelDocument>
+  <interface name="houdini_local_agent_experimental" label="Houdini Local Agent [EXPERIMENTAL]" icon="MISC_python" showNetworkNavigationBar="false" help_url="">
+    <script><![CDATA[
+import importlib
+
+from houdini_local_agent import panel
+
+panel = importlib.reload(panel)
+_widget = None
+
+
+def onCreateInterface():
+    global _widget
+    _widget = panel.create_panel()
+    return _widget
+]]></script>
+    <includeInPaneTabMenu menu_position="0" create_separator="true"/>
+    <includeInToolbarMenu menu_position="0" create_separator="false"/>
+    <help><![CDATA[Read-only experimental Local Agent PATCH generation panel.]]></help>
+  </interface>
+</pythonPanelDocument>
