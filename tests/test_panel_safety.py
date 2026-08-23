@@ -5,6 +5,7 @@ from pathlib import Path
 PANEL_PATH = Path(__file__).parents[1] / "src" / "houdini_local_agent" / "panel.py"
 STATE_PATH = Path(__file__).parents[1] / "src" / "houdini_local_agent" / "check_state.py"
 BRIDGE_CHECK_PATH = Path(__file__).parents[1] / "src" / "houdini_local_agent" / "bridge_check.py"
+SERVICE_PATH = Path(__file__).parents[1] / "src" / "houdini_local_agent" / "service.py"
 
 
 class PanelSafetyTests(unittest.TestCase):
@@ -37,6 +38,7 @@ class PanelSafetyTests(unittest.TestCase):
         self.assertEqual(bridge_source.count("dry_run=False"), 1)
         self.assertIn("def run_manual_execute(", bridge_source)
         self.assertIn("if preflight_result.get(\"success\") is not True:", bridge_source)
+        self.assertNotIn('@app.post("/execute"', SERVICE_PATH.read_text(encoding="utf-8"))
 
     def test_execute_flow_does_not_make_a_local_agent_service_request(self):
         source = PANEL_PATH.read_text(encoding="utf-8")
@@ -59,7 +61,45 @@ class PanelSafetyTests(unittest.TestCase):
         self.assertIn("proposal_generation != self._proposal_generation", source)
         self.assertIn("self._start_repair(", source)
         self.assertIn("automatic=True", source)
-        self.assertNotIn("self._review()", source)
+        self.assertIn("self._review(", source)
+        self.assertIn("MAX_AUTO_INTENT_REPAIR_ATTEMPTS", state_source)
+        self.assertIn("MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION", state_source)
+        self.assertIn("can_auto_intent_repair", state_source)
+        self.assertIn("record_auto_intent_review_result", source)
+        self.assertIn("mark_auto_preparation_ready", source)
+        self.assertNotIn("self._schedule_execute()", source)
+
+    def test_normal_ui_uses_collapsed_diagnostics_for_manual_controls(self):
+        source = PANEL_PATH.read_text(encoding="utf-8")
+
+        self.assertIn('QtWidgets.QGroupBox("Status")', source)
+        self.assertIn('self.diagnostics_toggle.setText("Diagnostics")', source)
+        self.assertIn("self.diagnostics_toggle.setChecked(False)", source)
+        self.assertIn("self.diagnostics_content.setVisible(False)", source)
+        self.assertIn("diagnostics_layout.addLayout(manual_controls)", source)
+        self.assertIn("format_service_indicator", source)
+
+    def test_panel_layout_uses_a_resizable_scroll_area_and_vertical_proposal_splitter(self):
+        source = PANEL_PATH.read_text(encoding="utf-8")
+
+        self.assertIn("self.panel_scroll_area = QtWidgets.QScrollArea()", source)
+        self.assertIn("self.panel_scroll_area.setWidgetResizable(True)", source)
+        self.assertIn("self.panel_scroll_area.setVerticalScrollBarPolicy(", source)
+        self.assertIn("QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded", source)
+        self.assertIn("self.panel_scroll_area.setWidget(self.panel_content)", source)
+        self.assertIn("self.proposal_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)", source)
+        self.assertIn("self.proposal_splitter.addWidget(self.patch_group)", source)
+        self.assertIn("self.proposal_splitter.addWidget(self.lower_section)", source)
+        self.assertIn("self.proposal_splitter.setChildrenCollapsible(False)", source)
+        self.assertIn("self.proposal_splitter.setCollapsible(0, False)", source)
+        self.assertIn("self.proposal_splitter.setCollapsible(1, False)", source)
+        self.assertIn("self.proposal_splitter.setStretchFactor(0, 3)", source)
+        self.assertIn("self.proposal_splitter.setStretchFactor(1, 1)", source)
+        self.assertIn("self.proposal_splitter.setSizes([360, 240])", source)
+        self.assertIn("self.patch_output.setMinimumHeight(120)", source)
+        self.assertIn("lower_layout.addWidget(self.diagnostics_content)", source)
+        self.assertIn("self.generate_button.clicked.connect(self._generate)", source)
+        self.assertIn("self.execute_button.clicked.connect(self._schedule_execute)", source)
 
 
 if __name__ == "__main__":

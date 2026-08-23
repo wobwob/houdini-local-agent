@@ -6,6 +6,7 @@ from houdini_local_agent.presentation import (
     build_houdini_check_display,
     build_intent_review_display,
     format_health_status,
+    format_service_indicator,
     service_unavailable_message,
 )
 
@@ -44,12 +45,19 @@ class PresentationTests(unittest.TestCase):
     def test_health_and_unavailable_messages_are_user_facing(self):
         self.assertEqual(
             format_health_status({"status": "ok", "model": "qwen3.5:9b"}),
-            "● Local Agent ready — qwen3.5:9b",
+            "Local Agent ready — qwen3.5:9b",
         )
         self.assertEqual(
             service_unavailable_message(),
             "Local Agent service is not reachable at 127.0.0.1:8765.",
         )
+
+    def test_service_indicator_colors_only_the_status_dot(self):
+        self.assertIn("#74b96b", format_service_indicator("ready", "Local Agent ready"))
+        self.assertIn("#d5a84b", format_service_indicator("busy", "Local Agent working"))
+        self.assertIn("#d76464", format_service_indicator("unavailable", "Unavailable"))
+        self.assertIn("#9b9b9b", format_service_indicator("unknown", "Unknown"))
+        self.assertIn("&lt;model&gt;", format_service_indicator("ready", "<model>"))
 
     def test_formats_successful_houdini_preflight(self):
         display = build_houdini_check_display(
@@ -91,7 +99,7 @@ class PresentationTests(unittest.TestCase):
 
         self.assertTrue(display.passed)
         self.assertIn("EXECUTION", display.status_text)
-        self.assertIn("Executed 2 operation(s).", display.status_text)
+        self.assertIn("Executed 2 operations.", display.status_text)
 
     def test_execution_failure_preserves_bridge_error_and_partial_change_warning(self):
         display = build_execution_display(

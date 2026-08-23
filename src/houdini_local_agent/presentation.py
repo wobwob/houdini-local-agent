@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from html import escape
 import json
-from typing import Any
+from typing import Any, Literal
 
 
 LOCAL_AGENT_URL = "http://127.0.0.1:8765"
+ServiceIndicatorState = Literal["unknown", "ready", "busy", "unavailable"]
+SERVICE_INDICATOR_COLORS: dict[ServiceIndicatorState, str] = {
+    "unknown": "#9b9b9b",
+    "ready": "#74b96b",
+    "busy": "#d5a84b",
+    "unavailable": "#d76464",
+}
 
 
 @dataclass(frozen=True)
@@ -47,13 +55,23 @@ class ExecutionDisplay:
     passed: bool
 
 
+def format_service_indicator(state: ServiceIndicatorState, message: str) -> str:
+    """Return restrained Houdini-compatible rich text with only the dot colored."""
+    if state not in SERVICE_INDICATOR_COLORS:
+        raise ValueError("Unknown Local Agent indicator state: %s" % state)
+    return '<span style="color: %s;">●</span> %s' % (
+        SERVICE_INDICATOR_COLORS[state],
+        escape(message),
+    )
+
+
 def format_health_status(payload: object) -> str:
     """Return a concise Local Agent health label from a decoded response."""
     if not isinstance(payload, Mapping):
         raise ValueError("Health response must be a JSON object.")
     if payload.get("status") != "ok" or not isinstance(payload.get("model"), str):
         raise ValueError("Health response did not report an available Local Agent model.")
-    return "● Local Agent ready — %s" % payload["model"]
+    return "Local Agent ready — %s" % payload["model"]
 
 
 def service_unavailable_message() -> str:
@@ -144,7 +162,10 @@ def build_execution_display(result: object) -> ExecutionDisplay:
     completed_count = len(completed) if isinstance(completed, list) else 0
     if result.get("success") is True:
         return ExecutionDisplay(
-            status_text="EXECUTION\n\n✓ Executed %d operation(s)." % completed_count,
+            status_text="EXECUTION\n\n✓ Executed %d operation%s." % (
+                completed_count,
+                "" if completed_count == 1 else "s",
+            ),
             passed=True,
         )
 

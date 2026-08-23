@@ -3,6 +3,8 @@ import unittest
 from houdini_local_agent.bridge_check import GeneratedPatchContext
 from houdini_local_agent.check_state import (
     MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS,
+    MAX_AUTO_INTENT_REPAIR_ATTEMPTS,
+    MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION,
     MAX_MANUAL_REPAIR_ATTEMPTS,
     REPAIR_LIMIT_MESSAGE,
     CheckLifecycle,
@@ -45,6 +47,21 @@ class CheckLifecycleTests(unittest.TestCase):
             passed=True,
             review_result={"passed": True, "summary": "Complete.", "issues": []},
         )
+
+    def _complete_auto_review(self, lifecycle, *, passed=True):
+        lifecycle.begin_review()
+        review_result = (
+            {"passed": True, "summary": "Complete.", "issues": []}
+            if passed
+            else self._failed_review_result()
+        )
+        lifecycle.record_intent_review_result(
+            "INTENT REVIEW\n\n%s" % ("✓ Passed" if passed else "✗ Issues found"),
+            passed=passed,
+            review_result=review_result,
+        )
+        lifecycle.record_auto_intent_review_result(review_result, passed=passed)
+        return review_result
 
     def test_check_is_disabled_until_a_patch_is_generated(self):
         lifecycle = CheckLifecycle()
@@ -295,18 +312,21 @@ class CheckLifecycleTests(unittest.TestCase):
         self.assertFalse(lifecycle.can_repair)
         self.assertIsNone(lifecycle.repair_source)
 
-    def test_auto_validation_check_pass_stops_without_repair(self):
+    def test_auto_validation_check_pass_automatically_continues_to_ready(self):
         lifecycle = CheckLifecycle()
         self._start_auto_validation(lifecycle)
 
         lifecycle.record_check_result("✓ Preflight passed", passed=True)
         lifecycle.record_auto_bridge_check_result("✓ Preflight passed", passed=True)
+        self._complete_auto_review(lifecycle)
+        lifecycle.mark_auto_preparation_ready()
 
         self.assertFalse(lifecycle.auto_validation_active)
         self.assertEqual(lifecycle.auto_bridge_repair_attempts, 0)
         self.assertFalse(lifecycle.can_repair)
-        self.assertTrue(lifecycle.can_review)
+        self.assertTrue(lifecycle.can_execute)
         self.assertIn("Check 1 passed", lifecycle.auto_validation_text)
+        self.assertIn("Intent Review passed", lifecycle.auto_validation_text)
 
     def test_auto_validation_repairs_a_failed_check_then_checks_replacement(self):
         lifecycle = CheckLifecycle()
@@ -325,11 +345,13 @@ class CheckLifecycleTests(unittest.TestCase):
         lifecycle.record_auto_bridge_repair_success()
         lifecycle.record_check_result("✓ Preflight passed", passed=True)
         lifecycle.record_auto_bridge_check_result("✓ Preflight passed", passed=True)
+        self._complete_auto_review(lifecycle)
+        lifecycle.mark_auto_preparation_ready()
 
         self.assertIs(lifecycle.patch, repaired)
         self.assertFalse(lifecycle.auto_validation_active)
         self.assertEqual(lifecycle.auto_bridge_repair_attempts, 1)
-        self.assertTrue(lifecycle.can_review)
+        self.assertTrue(lifecycle.can_execute)
         self.assertFalse(lifecycle.can_repair)
 
     def test_auto_validation_stops_after_two_repairs_and_keeps_manual_fallback(self):
@@ -353,7 +375,7 @@ class CheckLifecycleTests(unittest.TestCase):
         self.assertFalse(lifecycle.auto_validation_active)
         self.assertEqual(lifecycle.auto_bridge_repair_attempts, 2)
         self.assertTrue(lifecycle.can_repair)
-        self.assertIn("failed after 2 repair attempts", lifecycle.auto_validation_text)
+        self.assertIn("Automatic Bridge Repair limit reached", lifecycle.auto_validation_text)
 
     def test_auto_validation_stops_after_two_repairs_then_passes(self):
         lifecycle = CheckLifecycle()
@@ -368,10 +390,12 @@ class CheckLifecycleTests(unittest.TestCase):
 
         lifecycle.record_check_result("✓ Preflight passed", passed=True)
         lifecycle.record_auto_bridge_check_result("✓ Preflight passed", passed=True)
+        self._complete_auto_review(lifecycle)
+        lifecycle.mark_auto_preparation_ready()
 
         self.assertFalse(lifecycle.auto_validation_active)
         self.assertEqual(lifecycle.auto_bridge_repair_attempts, 2)
-        self.assertTrue(lifecycle.can_review)
+        self.assertTrue(lifecycle.can_execute)
         self.assertFalse(lifecycle.can_repair)
 
     def test_new_generation_resets_auto_validation_attempts_and_progress(self):
@@ -448,6 +472,94 @@ class CheckLifecycleTests(unittest.TestCase):
         self.assertTrue(lifecycle.auto_validation_active)
         self.assertFalse(lifecycle.can_review)
         self.assertIn("Manual Repair generated", lifecycle.auto_validation_text)
+
+    def test_failed_auto_intent_review_starts_bounded_intent_repair(self):
+        lifecycle = CheckLifecycle()
+        self._start_auto_validation(lifecycle)
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+        lifecycle.record_auto_bridge_check_result("✓ Preflight passed", passed=True)
+        review_result = self._complete_auto_review(lifecycle, passed=False)
+
+        self.assertTrue(lifecycle.can_auto_intent_repair)
+        self.assertEqual(lifecycle.begin_auto_intent_repair(), 1)
+        lifecycle.record_repaired_patch([{"action": "set_node_position"}])
+        lifecycle.record_auto_intent_repair_success()
+        lifecycle.start_auto_bridge_validation(origin="intent_repair")
+
+        self.assertEqual(lifecycle.auto_intent_repair_attempts, 1)
+        self.assertEqual(lifecycle.auto_bridge_repair_attempts, 0)
+        self.assertEqual(lifecycle.repair_feedback, None)
+        self.assertEqual(review_result["passed"], False)
+        self.assertIn("Intent Repair 1", lifecycle.auto_validation_text)
+
+    def test_one_and_two_auto_intent_repairs_can_reach_ready(self):
+        for repairs in (1, 2):
+            with self.subTest(repairs=repairs):
+                lifecycle = CheckLifecycle()
+                self._start_auto_validation(lifecycle)
+                for index in range(repairs):
+                    lifecycle.record_check_result("✓ Preflight passed", passed=True)
+                    lifecycle.record_auto_bridge_check_result("✓ Preflight passed", passed=True)
+                    self._complete_auto_review(lifecycle, passed=False)
+                    self.assertEqual(lifecycle.begin_auto_intent_repair(), index + 1)
+                    lifecycle.record_repaired_patch([{"action": "repair", "index": index}])
+                    lifecycle.record_auto_intent_repair_success()
+                    lifecycle.start_auto_bridge_validation(origin="intent_repair")
+
+                lifecycle.record_check_result("✓ Preflight passed", passed=True)
+                lifecycle.record_auto_bridge_check_result("✓ Preflight passed", passed=True)
+                self._complete_auto_review(lifecycle, passed=True)
+                lifecycle.mark_auto_preparation_ready()
+
+                self.assertTrue(lifecycle.can_execute)
+                self.assertEqual(lifecycle.auto_intent_repair_attempts, repairs)
+                self.assertIn("Ready to execute", lifecycle.main_status_text)
+
+    def test_two_auto_intent_repairs_then_failure_stops_without_third(self):
+        lifecycle = CheckLifecycle()
+        self._start_auto_validation(lifecycle)
+        for index in range(MAX_AUTO_INTENT_REPAIR_ATTEMPTS):
+            lifecycle.record_check_result("✓ Preflight passed", passed=True)
+            lifecycle.record_auto_bridge_check_result("✓ Preflight passed", passed=True)
+            self._complete_auto_review(lifecycle, passed=False)
+            self.assertTrue(lifecycle.can_auto_intent_repair)
+            self.assertEqual(lifecycle.begin_auto_intent_repair(), index + 1)
+            lifecycle.record_repaired_patch([{"action": "repair", "index": index}])
+            lifecycle.record_auto_intent_repair_success()
+            lifecycle.start_auto_bridge_validation(origin="intent_repair")
+
+        lifecycle.record_check_result("✓ Preflight passed", passed=True)
+        lifecycle.record_auto_bridge_check_result("✓ Preflight passed", passed=True)
+        self._complete_auto_review(lifecycle, passed=False)
+
+        self.assertFalse(lifecycle.can_auto_intent_repair)
+        lifecycle.finish_auto_preparation_failure(
+            lifecycle.auto_repair_limit_detail("intent_review")
+        )
+        self.assertFalse(lifecycle.auto_validation_active)
+        self.assertTrue(lifecycle.can_repair)
+        self.assertIn("Intent Repair limit reached", lifecycle.main_status_text)
+        with self.assertRaisesRegex(RuntimeError, "not eligible"):
+            lifecycle.begin_auto_intent_repair()
+
+    def test_global_automatic_repair_guard_stops_new_repairs(self):
+        lifecycle = CheckLifecycle()
+        self._start_auto_validation(lifecycle)
+        lifecycle.record_check_result("✗ PREFLIGHT FAILED", passed=False)
+        lifecycle.record_auto_bridge_check_result("✗ PREFLIGHT FAILED", passed=False)
+        lifecycle.auto_repair_operations = MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION
+
+        self.assertFalse(lifecycle.can_auto_bridge_repair)
+        self.assertIn("safety limit reached", lifecycle.auto_repair_limit_detail("bridge_check"))
+
+    def test_auto_review_requires_current_bridge_pass(self):
+        lifecycle = CheckLifecycle()
+        self._start_auto_validation(lifecycle)
+        lifecycle.record_check_result("✗ PREFLIGHT FAILED", passed=False)
+        lifecycle.record_auto_bridge_check_result("✗ PREFLIGHT FAILED", passed=False)
+
+        with self.assertRaisesRegex(RuntimeError, "not eligible"):
+            lifecycle.begin_review()
 
     def test_execute_is_disabled_initially_and_after_check_only(self):
         lifecycle = CheckLifecycle()
@@ -527,6 +639,7 @@ class CheckLifecycleTests(unittest.TestCase):
         lifecycle.record_repaired_patch([{"action": "replacement"}])
 
         self.assertGreater(lifecycle.proposal_revision, authorized_revision)
+        self.assertFalse(lifecycle.is_current_proposal(authorized_revision))
         self.assertFalse(lifecycle.can_execute)
         self.assertIsNone(lifecycle.checked_revision)
         self.assertIsNone(lifecycle.reviewed_revision)
@@ -558,6 +671,7 @@ class CheckLifecycleTests(unittest.TestCase):
         self.assertFalse(lifecycle.can_check)
         self.assertFalse(lifecycle.can_review)
         self.assertFalse(lifecycle.can_repair)
+        self.assertIn("Executed 6 operation(s)", lifecycle.main_status_text)
         with self.assertRaisesRegex(RuntimeError, "not eligible for Execute"):
             lifecycle.begin_execution()
 

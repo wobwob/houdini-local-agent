@@ -10,8 +10,11 @@ from .bridge_check import GeneratedPatchContext
 
 MAX_MANUAL_REPAIR_ATTEMPTS = 3
 MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS = 2
+MAX_AUTO_INTENT_REPAIR_ATTEMPTS = 2
+MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION = 6
 REPAIR_LIMIT_MESSAGE = "Repair attempt limit reached. Generate a fresh proposal or adjust the request."
 RepairSource = Literal["bridge_check", "intent_review"]
+ProposalStatus = Literal["idle", "preparing", "ready", "needs_attention", "executed", "execution_failed"]
 
 
 @dataclass(frozen=True)
@@ -24,7 +27,13 @@ class RepairFeedback:
 
 @dataclass
 class CheckLifecycle:
-    """Tracks one proposal through manual Check and Repair interactions."""
+    """Tracks one bounded automatic proposal-preparation lineage and manual fallbacks.
+
+    A generation may make at most two automatic Intent Repairs.  Each current
+    PATCH revision may make at most two automatic Bridge Repairs.  The total
+    automatic repairs across the generation is capped at six as a final
+    runaway-loop guard.
+    """
 
     patch: list[Any] | None = None
     generated_context: GeneratedPatchContext | None = None
@@ -35,6 +44,8 @@ class CheckLifecycle:
     local_semantic_errors: list[str] = field(default_factory=list)
     repair_attempts: int = 0
     auto_bridge_repair_attempts: int = 0
+    auto_intent_repair_attempts: int = 0
+    auto_repair_operations: int = 0
     auto_validation_active: bool = False
     auto_validation_text: str = "Waiting for generated PATCH."
     auto_validation_events: list[str] = field(default_factory=list)
@@ -51,6 +62,9 @@ class CheckLifecycle:
     execution_in_progress: bool = False
     execution_attempted: bool = False
     execution_text: str = "Not run"
+    execution_succeeded: bool | None = None
+    proposal_status: ProposalStatus = "idle"
+    proposal_status_detail: str = "Enter a request and generate a proposal."
 
     @property
     def can_check(self) -> bool:
@@ -104,13 +118,66 @@ class CheckLifecycle:
         )
 
     @property
+    def main_status_text(self) -> str:
+        """Compact normal-mode summary; full facts remain in Diagnostics."""
+        if self.proposal_status == "ready":
+            repairs = self.auto_repair_operations
+            repair_text = "%d automatic repair%s" % (
+                repairs,
+                "" if repairs == 1 else "s",
+            )
+            return "✓ Ready to execute\nChecked against Houdini\nIntent verified\n%s" % repair_text
+        if self.proposal_status == "preparing":
+            return "Preparing proposal…\n%s" % self.proposal_status_detail
+        if self.proposal_status == "needs_attention":
+            if self.proposal_status_detail.startswith("✗ Houdini context changed"):
+                return self.proposal_status_detail
+            return "✗ Proposal needs attention\n%s\nOpen Diagnostics for details." % (
+                self.proposal_status_detail,
+            )
+        if self.proposal_status == "executed":
+            return "%s\nThe proposal is now terminal." % self.proposal_status_detail
+        if self.proposal_status == "execution_failed":
+            return "✗ Execution failed\nThe proposal is now terminal. Open Diagnostics for details."
+        return self.proposal_status_detail
+
+    @property
     def can_auto_bridge_repair(self) -> bool:
         return (
             self.auto_validation_active
             and self.repair_feedback is not None
             and self.repair_feedback.source == "bridge_check"
             and self.auto_bridge_repair_attempts < MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS
+            and self.auto_repair_operations < MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION
             and not self.repair_in_progress
+        )
+
+    @property
+    def can_auto_intent_repair(self) -> bool:
+        return (
+            self.auto_validation_active
+            and self.repair_feedback is not None
+            and self.repair_feedback.source == "intent_review"
+            and self.auto_intent_repair_attempts < MAX_AUTO_INTENT_REPAIR_ATTEMPTS
+            and self.auto_repair_operations < MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION
+            and not self.repair_in_progress
+        )
+
+    def auto_repair_limit_detail(self, source: RepairSource) -> str:
+        """Explain the precise bound that stopped automatic preparation."""
+        if self.auto_repair_operations >= MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION:
+            return (
+                "Automatic repair safety limit reached (%d operations per generation)."
+                % MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION
+            )
+        if source == "bridge_check":
+            return (
+                "Automatic Bridge Repair limit reached (%d for this PATCH revision)."
+                % MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS
+            )
+        return (
+            "Automatic Intent Repair limit reached (%d for this generation)."
+            % MAX_AUTO_INTENT_REPAIR_ATTEMPTS
         )
 
     def begin_generation(self) -> None:
@@ -125,6 +192,8 @@ class CheckLifecycle:
         self.local_semantic_errors = []
         self.repair_attempts = 0
         self.auto_bridge_repair_attempts = 0
+        self.auto_intent_repair_attempts = 0
+        self.auto_repair_operations = 0
         self.auto_validation_active = False
         self.auto_validation_text = "Waiting for generated PATCH."
         self.auto_validation_events = []
@@ -136,6 +205,9 @@ class CheckLifecycle:
         self.execution_in_progress = False
         self.execution_attempted = False
         self.execution_text = "Not run"
+        self.execution_succeeded = None
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Generating PATCH…"
         self._reset_intent_review()
 
     def record_generated_patch(
@@ -161,38 +233,65 @@ class CheckLifecycle:
         self.execution_in_progress = False
         self.execution_attempted = False
         self.execution_text = "Not run"
+        self.execution_succeeded = None
+        if self.local_semantic_errors:
+            self.proposal_status = "needs_attention"
+            self.proposal_status_detail = "Local semantic validation failed."
+        else:
+            self.proposal_status = "preparing"
+            self.proposal_status_detail = "Preparing proposal…"
         self._reset_intent_review()
 
     def start_auto_bridge_validation(self, *, origin: str) -> None:
-        """Begin the bounded automatic Bridge Check/Bridge Repair cycle."""
+        """Begin or resume bounded automatic Bridge validation for this PATCH."""
         if not self.can_check:
             raise RuntimeError("The current PATCH is not eligible for automatic Houdini validation.")
         self.auto_validation_active = True
         if origin == "generated":
             self.auto_bridge_repair_attempts = 0
+            self.auto_intent_repair_attempts = 0
+            self.auto_repair_operations = 0
             self.last_auto_bridge_error = None
-            self.auto_validation_events = ["✓ Generated proposal", "Running Check 1…"]
+            self.auto_validation_events = ["✓ Generated proposal"]
+            self.proposal_status = "preparing"
+            self.proposal_status_detail = "Checking against Houdini — attempt 1"
             self._render_auto_validation_text()
             return
+        self.auto_bridge_repair_attempts = 0
         self.last_auto_bridge_error = None
-        self.auto_validation_events = [
-            "✓ Manual Repair generated",
-            "Running automatic Bridge Check…",
-        ]
+        if origin == "intent_repair":
+            self.auto_validation_events.extend(
+                ["✓ Intent Repair %d generated" % self.auto_intent_repair_attempts]
+            )
+        else:
+            self.auto_validation_events.append("✓ Manual Repair generated")
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Checking against Houdini — attempt 1"
+        self._render_auto_validation_text()
+
+    def begin_auto_bridge_check(self) -> None:
+        """Record the next real automatic Check without simulating a UI click."""
+        if not self.auto_validation_active:
+            raise RuntimeError("Automatic Houdini validation is not active.")
+        check_number = self.auto_bridge_repair_attempts + 1
+        self.auto_validation_events.append("Running Check %d…" % check_number)
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Checking against Houdini — attempt %d" % check_number
         self._render_auto_validation_text()
 
     def record_auto_bridge_check_result(self, text: str, *, passed: bool) -> None:
         """Append an operational Check event without exposing model reasoning."""
         check_number = self.auto_bridge_repair_attempts + 1
         if passed:
-            self.auto_validation_events.extend(
-                ["✓ Check %d passed" % check_number, "Ready for manual Intent Review."]
-            )
-            self.auto_validation_active = False
+            self.auto_validation_events.append("✓ Check %d passed" % check_number)
+            self.proposal_status = "preparing"
+            self.proposal_status_detail = "Reviewing intent…"
             self._render_auto_validation_text()
             return
         self.last_auto_bridge_error = text
         self.auto_validation_events.append("✗ Check %d failed" % check_number)
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Houdini validation needs repair."
         self._render_auto_validation_text()
 
     def begin_auto_bridge_repair(self) -> int:
@@ -200,9 +299,16 @@ class CheckLifecycle:
         if not self.can_auto_bridge_repair:
             raise RuntimeError("The current PATCH is not eligible for automatic Bridge Repair.")
         self.auto_bridge_repair_attempts += 1
+        self.auto_repair_operations += 1
         self.repair_in_progress = True
         self.auto_validation_events.append(
-            "Running automatic Bridge Repair %d…" % self.auto_bridge_repair_attempts
+            "Running automatic Bridge Repair %d/%d…"
+            % (self.auto_bridge_repair_attempts, MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS)
+        )
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Repairing Houdini validation issue — %d/%d" % (
+            self.auto_bridge_repair_attempts,
+            MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS,
         )
         self._render_auto_validation_text()
         return self.auto_bridge_repair_attempts
@@ -214,19 +320,80 @@ class CheckLifecycle:
         )
         self._render_auto_validation_text()
 
+    def begin_auto_intent_repair(self) -> int:
+        """Start one bounded automatic Intent Review repair request."""
+        if not self.can_auto_intent_repair:
+            raise RuntimeError("The current PATCH is not eligible for automatic Intent Repair.")
+        self.auto_intent_repair_attempts += 1
+        self.auto_repair_operations += 1
+        self.repair_in_progress = True
+        self.auto_validation_events.append(
+            "Running automatic Intent Repair %d/%d…"
+            % (self.auto_intent_repair_attempts, MAX_AUTO_INTENT_REPAIR_ATTEMPTS)
+        )
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Repairing intent issue — %d/%d" % (
+            self.auto_intent_repair_attempts,
+            MAX_AUTO_INTENT_REPAIR_ATTEMPTS,
+        )
+        self._render_auto_validation_text()
+        return self.auto_intent_repair_attempts
+
+    def record_auto_intent_repair_success(self) -> None:
+        self.auto_validation_events.append(
+            "✓ Automatic Intent Repair %d generated"
+            % self.auto_intent_repair_attempts
+        )
+        self._render_auto_validation_text()
+
+    def record_auto_intent_review_result(self, review_result: dict[str, Any], *, passed: bool) -> None:
+        """Record review outcome facts without retaining model reasoning."""
+        if passed:
+            self.auto_validation_events.append("✓ Intent Review passed")
+            self._render_auto_validation_text()
+            return
+        issues = review_result.get("issues")
+        count = len(issues) if isinstance(issues, list) else 0
+        self.auto_validation_events.append("✗ Intent Review found %d issue(s)" % count)
+        self._render_auto_validation_text()
+
+    def mark_auto_preparation_ready(self) -> None:
+        """Expose Execute only after current Check and Review approvals match."""
+        self.auto_validation_active = False
+        if not self.can_execute:
+            self.finish_auto_preparation_failure(
+                "The current PATCH did not retain both required approvals."
+            )
+            return
+        self.auto_validation_events.append("✓ Proposal ready to execute")
+        self.proposal_status = "ready"
+        self.proposal_status_detail = "Ready"
+        self._render_auto_validation_text()
+
     def finish_auto_bridge_validation_failure(
         self,
         detail: str | None = None,
         *,
         allow_manual_repair: bool = True,
     ) -> None:
-        """Stop automation and preserve the latest Bridge feedback for manual Repair."""
-        self.auto_validation_active = False
-        message = "✗ Automatic validation failed after %d repair attempts." % (
-            self.auto_bridge_repair_attempts,
+        """Backward-compatible Bridge-specific automatic preparation stop."""
+        bridge_detail = detail or self.auto_repair_limit_detail("bridge_check")
+        self.finish_auto_preparation_failure(
+            bridge_detail,
+            allow_manual_repair=allow_manual_repair,
         )
-        if detail:
-            message += "\n\n%s" % detail
+
+    def finish_auto_preparation_failure(
+        self,
+        detail: str,
+        *,
+        allow_manual_repair: bool = True,
+    ) -> None:
+        """Stop automation and retain the exact manual fallback diagnosis."""
+        self.auto_validation_active = False
+        self.proposal_status = "needs_attention"
+        self.proposal_status_detail = detail
+        message = "✗ Proposal needs attention\n\n%s" % detail
         message += (
             "\n\nYou can Repair manually or generate a new proposal."
             if allow_manual_repair
@@ -243,6 +410,9 @@ class CheckLifecycle:
         self.repair_feedback = None
         self.houdini_check_passed = False
         self.checked_revision = None
+        if not self.auto_validation_active:
+            self.proposal_status = "preparing"
+            self.proposal_status_detail = "Checking against Houdini…"
         self._reset_intent_review()
 
     def record_check_result(self, text: str, *, passed: bool) -> None:
@@ -252,6 +422,13 @@ class CheckLifecycle:
         )
         self.houdini_check_passed = passed
         self.checked_revision = self.proposal_revision if passed else None
+        if not self.auto_validation_active:
+            if passed:
+                self.proposal_status = "needs_attention"
+                self.proposal_status_detail = "Houdini Check passed. Run Intent Review in Diagnostics."
+            else:
+                self.proposal_status = "needs_attention"
+                self.proposal_status_detail = "Houdini Check failed."
         self._reset_intent_review()
         if not passed and self.repair_attempts >= MAX_MANUAL_REPAIR_ATTEMPTS:
             self.houdini_check_text = "%s\n\n%s" % (text, REPAIR_LIMIT_MESSAGE)
@@ -284,6 +461,8 @@ class CheckLifecycle:
         self.houdini_check_text = "Not run"
         self.houdini_check_passed = False
         self.checked_revision = None
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Preparing repaired PATCH…"
         self._reset_intent_review()
 
     def finish_repair_request(self) -> None:
@@ -298,6 +477,14 @@ class CheckLifecycle:
         # A new review request supersedes any prior approval until it returns.
         self._reset_intent_review()
         self.review_in_progress = True
+        if self.auto_validation_active:
+            self.auto_validation_events.append("Running Intent Review…")
+            self.proposal_status = "preparing"
+            self.proposal_status_detail = "Reviewing intent…"
+            self._render_auto_validation_text()
+        else:
+            self.proposal_status = "preparing"
+            self.proposal_status_detail = "Reviewing intent…"
 
     def record_intent_review_result(
         self,
@@ -315,6 +502,13 @@ class CheckLifecycle:
             if passed
             else RepairFeedback(source="intent_review", payload=dict(review_result))
         )
+        if not self.auto_validation_active:
+            if passed and self.can_execute:
+                self.proposal_status = "ready"
+                self.proposal_status_detail = "Ready"
+            elif not passed:
+                self.proposal_status = "needs_attention"
+                self.proposal_status_detail = "Intent Review found issues."
         self._append_repair_limit_message()
 
     def finish_review_request(self) -> None:
@@ -341,6 +535,9 @@ class CheckLifecycle:
         self.execution_in_progress = False
         self.execution_attempted = False
         self.execution_text = "Not run"
+        self.execution_succeeded = None
+        self.proposal_status = "needs_attention"
+        self.proposal_status_detail = "✗ Houdini context changed\nGenerate a new proposal."
         self._reset_intent_review()
 
     def begin_execution(self) -> int:
@@ -349,7 +546,13 @@ class CheckLifecycle:
             raise RuntimeError("The current PATCH is not eligible for Execute.")
         self.execution_in_progress = True
         self.execution_text = "Running final Classic Bridge preflight…"
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Running final Houdini preflight…"
         return self.proposal_revision
+
+    def is_current_proposal(self, proposal_revision: int) -> bool:
+        """Guard asynchronous Check, Repair, and Review callbacks by PATCH revision."""
+        return self.proposal_revision == proposal_revision and self.patch is not None
 
     def is_current_execution(self, proposal_revision: int) -> bool:
         """Reject a queued Execute callback after proposal state has changed."""
@@ -365,6 +568,8 @@ class CheckLifecycle:
         self.execution_in_progress = False
         self.execution_text = "FINAL PRE-EXECUTION CHECK\n\n%s" % text
         self.record_check_result(text, passed=False)
+        self.proposal_status = "needs_attention"
+        self.proposal_status_detail = "Final Houdini preflight failed."
 
     def record_execution_success(self, text: str) -> None:
         """Enter a terminal state after Classic Bridge has applied the PATCH."""
@@ -378,6 +583,7 @@ class CheckLifecycle:
         self.execution_in_progress = False
         self.execution_attempted = True
         self.execution_text = text
+        self.execution_succeeded = "✓ Executed" in text
         self.latest_check_error = None
         self.repair_feedback = None
         self.houdini_check_passed = False
@@ -387,6 +593,15 @@ class CheckLifecycle:
         self.auto_validation_events = ["Execution is terminal for this proposal."]
         self.auto_validation_text = "HOUDINI VALIDATION\n\nExecution is terminal for this proposal."
         self.last_auto_bridge_error = None
+        if self.execution_succeeded:
+            self.proposal_status = "executed"
+            self.proposal_status_detail = next(
+                (line for line in text.splitlines() if line.startswith("✓ Executed")),
+                "✓ Executed",
+            )
+        else:
+            self.proposal_status = "execution_failed"
+            self.proposal_status_detail = "Execution failed"
         self._reset_intent_review()
 
     def _reset_intent_review(self) -> None:
