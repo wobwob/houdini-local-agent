@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <pythonPanelDocument>
-  <interface name="houdini_local_agent_experimental" label="Houdini Local Agent [EXPERIMENTAL]" icon="MISC_python" showNetworkNavigationBar="false" help_url="">
+  <interface name="houdini_local_agent_experimental" label="Houdini Local Agent" icon="MISC_python" showNetworkNavigationBar="false" help_url="">
     <script><![CDATA[
 import importlib
 
@@ -17,6 +17,6 @@ def onCreateInterface():
 ]]></script>
     <includeInPaneTabMenu menu_position="0" create_separator="true"/>
     <includeInToolbarMenu menu_position="0" create_separator="false"/>
-    <help><![CDATA[Read-only experimental Local Agent PATCH generation panel.]]></help>
+    <help><![CDATA[Read-only Local Agent PATCH generation panel for ordinary SOP workflows.]]></help>
   </interface>
 </pythonPanelDocument>

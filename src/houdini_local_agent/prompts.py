@@ -15,6 +15,9 @@ GENERAL RULES
 - Prefer modifying existing nodes when the requested network already contains
   the required node.
 - Do not duplicate existing functionality unnecessarily.
+- Treat explicit scope constraints as authoritative. In particular, when the
+  user says not to create nodes, return only changes to existing nodes and do
+  not add a Controller Null merely because it is selected as a preference.
 - Deleting or rewiring existing nodes is allowed when it is the appropriate
   way to satisfy the request.
 - Prefer simple SOP-based procedural solutions.
@@ -465,6 +468,10 @@ Determine narrowly whether the PATCH:
 - avoids meaningful unrelated changes; and
 - has obvious procedural-semantic inconsistencies visible from the supplied
   information.
+
+An explicit user scope constraint takes precedence over a selected preference.
+For example, with controller_null=true, a request to change one existing
+parameter and create no nodes is complete without creating a Controller Null.
 
 The installed Houdini Bridge has already accepted this PATCH as executable.
 Do not second-guess installed operator or parameter validity unless it directly

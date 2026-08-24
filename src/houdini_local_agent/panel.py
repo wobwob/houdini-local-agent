@@ -64,7 +64,6 @@ _REQUIREMENT_SETTINGS_APPLICATION = "ExperimentalPanel"
 _CONTROLLER_NULL_TOOLTIP = (
     "Require centralized parameter controls on a wire-free controller Null when appropriate."
 )
-_HDA_CONTROLLER_TOOLTIP = "The HDA node is the controller for a finished asset."
 _CONTEXT_MODE_CURRENT_NETWORK = "current_network"
 _CONTEXT_MODE_SELECTED_UPSTREAM = "selected_upstream"
 _CURRENT_NETWORK_TOOLTIP = (
@@ -134,7 +133,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         layout.setSpacing(8)
         self.panel_scroll_area.setWidget(self.panel_content)
 
-        title = QtWidgets.QLabel("Houdini Local Agent [EXPERIMENTAL]")
+        title = QtWidgets.QLabel("Houdini Local Agent")
         title.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.TitleFont))
         layout.addWidget(title)
 
@@ -200,17 +199,12 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.object_merges_requirement.setToolTip(
             "Prefer Object Merges only for useful module or container boundaries."
         )
-        self.create_hda_requirement = QtWidgets.QCheckBox("Create HDA")
-        self.create_hda_requirement.setToolTip(
-            "Build the requested procedural network as a reusable Houdini Digital Asset with exposed controls."
-        )
         requirement_widgets = (
             ("controller_null", self.controller_null_requirement, 0, 0),
             ("comments", self.comments_requirement, 0, 1),
             ("cleanup", self.cleanup_requirement, 0, 2),
             ("network_boxes", self.network_boxes_requirement, 1, 0),
             ("object_merges", self.object_merges_requirement, 1, 1),
-            ("create_hda", self.create_hda_requirement, 1, 2),
         )
         self._requirement_checkboxes: dict[str, QtWidgets.QCheckBox] = {}
         for key, checkbox, row, column in requirement_widgets:
@@ -222,12 +216,6 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 )
             )
             requirements_layout.addWidget(checkbox, row, column)
-        self._apply_create_hda_requirement_state(
-            self.create_hda_requirement.isChecked(), persist=True
-        )
-        self.create_hda_requirement.toggled.connect(
-            self._handle_create_hda_requirement_toggled
-        )
         requirements_layout.setColumnStretch(2, 1)
         layout.addWidget(self.requirements_group)
 
@@ -436,21 +424,6 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
     def _save_requirement_setting(self, key: str, checked: bool) -> None:
         self._settings.setValue("%s/%s" % (_REQUIREMENT_SETTINGS_PREFIX, key), checked)
 
-    def _handle_create_hda_requirement_toggled(self, checked: bool) -> None:
-        """The finished HDA, rather than a Null, owns exposed user controls."""
-        self._apply_create_hda_requirement_state(checked, persist=True)
-
-    def _apply_create_hda_requirement_state(self, create_hda: bool, *, persist: bool) -> None:
-        """Normalize legacy persisted state safely, with Create HDA taking precedence."""
-        self.controller_null_requirement.setEnabled(not create_hda)
-        self.controller_null_requirement.setToolTip(
-            _HDA_CONTROLLER_TOOLTIP if create_hda else _CONTROLLER_NULL_TOOLTIP
-        )
-        if create_hda and self.controller_null_requirement.isChecked():
-            self.controller_null_requirement.setChecked(False)
-        if create_hda and persist:
-            self._save_requirement_setting("controller_null", False)
-
     def _current_modeling_requirements(self) -> RequirementSelection:
         """Capture all explicit selections for the next proposal generation."""
         return RequirementSelection.from_mapping(
@@ -566,12 +539,11 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._staged_generation = None
         self._clear_followups()
         self.patch_output.clear()
-        self._set_local_validation("Planning bounded Local Agent stages…")
+        self._set_local_validation("Generating one complete bounded PATCH…")
         self._render_check_lifecycle()
 
         try:
             self._require_main_thread()
-            hda_environment = self._capture_hda_environment(requirements)
             generated_context = self._capture_generated_patch_context()
             context_mode = self._current_context_mode()
             context = self._capture_generation_context(context_mode)
@@ -588,28 +560,25 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 "context": context,
                 "request": request_text,
                 "requirements": requirements.to_dict(),
-                "hda_environment": (
-                    hda_environment.to_dict() if hda_environment is not None else None
-                ),
             }
         ).encode("utf-8")
-        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/plan" % LOCAL_AGENT_URL))
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/generate" % LOCAL_AGENT_URL))
         request.setHeader(
             QtNetwork.QNetworkRequest.KnownHeaders.ContentTypeHeader,
             "application/json",
         )
         reply = self._network_manager.post(request, payload)
         self._generate_reply = reply
-        self._set_generate_busy(True, "Planning proposal stages with the local Qwen model…")
+        self._set_generate_busy(True, "Generating a complete PATCH with the local Qwen model…")
         reply.finished.connect(
-            lambda: self._handle_plan_reply(
+            lambda: self._handle_generate_reply(
                 reply,
                 generated_context,
                 context,
                 context_mode,
                 request_text,
                 requirements,
-                hda_environment,
+                None,
                 proposal_generation,
             )
         )
@@ -626,21 +595,6 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             inspect_current_context=inspect_current_context,
             resolve_node=hou.node,
         )
-
-    @staticmethod
-    def _capture_hda_environment(
-        requirements: RequirementSelection,
-    ) -> HdaEnvironment | None:
-        """Read only Houdini's fixed, trusted HDA-extension capability query."""
-        if not requirements.create_hda:
-            return None
-        try:
-            return HdaEnvironment(default_file_extension=hou.hda.defaultFileExtension())
-        except Exception as error:
-            raise RuntimeError(
-                "Could not read Houdini's default HDA file extension for Create HDA: %s"
-                % error
-            ) from error
 
     def _capture_selected_upstream_context(self) -> str:
         """Use the Classic Bridge's read-only context/export API unchanged."""
@@ -1309,8 +1263,14 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 return
             status = _http_status(reply)
             if status != 200:
-                message = _operation_error_message(
-                    "Generation", status, _reply_text(reply), reply.errorString()
+                response_text = _reply_text(reply)
+                message = (
+                    "Generation exceeded the simple PATCH output budget. "
+                    "Break the request into smaller modeling requests and Generate again."
+                    if _is_output_truncated_error(response_text)
+                    else _operation_error_message(
+                        "Generation", status, response_text, reply.errorString()
+                    )
                 )
                 self._set_local_validation(message)
                 if status is None:

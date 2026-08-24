@@ -242,14 +242,22 @@ class RequirementsPanelSourceTests(unittest.TestCase):
             'QCheckBox("Cleanup")',
             'QCheckBox("Network Boxes")',
             'QCheckBox("Object Merges")',
-            'QCheckBox("Create HDA")',
         ):
             self.assertIn(label, normal_ui)
+        self.assertNotIn('QCheckBox("Create HDA")', normal_ui)
         self.assertIn("QtWidgets.QGridLayout(self.requirements_group)", normal_ui)
         self.assertIn("QtCore.QSettings(", source)
         self.assertIn('_REQUIREMENT_SETTINGS_PREFIX = "modeling_requirements"', source)
         self.assertIn("self._load_requirement_setting(key)", source)
         self.assertIn("self._save_requirement_setting(", source)
+        for key in (
+            "controller_null",
+            "comments",
+            "cleanup",
+            "network_boxes",
+            "object_merges",
+        ):
+            self.assertIn('("%s", self.' % key, normal_ui)
 
     def test_panel_snapshots_requirements_for_generate_and_reuses_lineage_for_repair_review(self):
         source = PANEL_PATH.read_text(encoding="utf-8")
@@ -283,18 +291,27 @@ class RequirementsPanelSourceTests(unittest.TestCase):
             "cleanup_requirement",
             "network_boxes_requirement",
             "object_merges_requirement",
-            "create_hda_requirement",
         ):
             self.assertIn("%s.setToolTip(" % control, source)
 
-    def test_panel_hda_controls_and_fixed_extension_discovery_are_explicit(self):
+    def test_normal_generate_uses_one_direct_patch_and_never_enters_staging(self):
+        source = PANEL_PATH.read_text(encoding="utf-8")
+        generate_method = source.split("    def _generate", 1)[1].split(
+            "    def _capture_generated_patch_context", 1
+        )[0]
+
+        self.assertIn('QtCore.QUrl("%s/generate" % LOCAL_AGENT_URL)', generate_method)
+        self.assertIn("self._handle_generate_reply(", generate_method)
+        self.assertNotIn('QtCore.QUrl("%s/plan" % LOCAL_AGENT_URL)', generate_method)
+        self.assertNotIn("_handle_plan_reply(", generate_method)
+        self.assertNotIn("_capture_hda_environment", generate_method)
+        self.assertNotIn("hou.eval", source)
+
+    def test_direct_generation_explains_the_simple_patch_size_boundary(self):
         source = PANEL_PATH.read_text(encoding="utf-8")
 
-        self.assertIn("The HDA node is the controller for a finished asset.", source)
-        self.assertIn("self.controller_null_requirement.setEnabled(not create_hda)", source)
-        self.assertIn("self.controller_null_requirement.setChecked(False)", source)
-        self.assertIn("hou.hda.defaultFileExtension()", source)
-        self.assertNotIn("hou.eval", source)
+        self.assertIn("Generation exceeded the simple PATCH output budget.", source)
+        self.assertIn("Break the request into smaller modeling requests", source)
 
 
 class RequirementsDocumentationTests(unittest.TestCase):
@@ -304,6 +321,24 @@ class RequirementsDocumentationTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8").lower()
             self.assertIn("reference image input is planned but not implemented", text)
             self.assertNotIn("image input is available", text)
+
+    def test_docs_center_the_direct_simple_workflow_and_park_hda(self):
+        for path in (README_PATH, USER_GUIDE_PATH, ARCHITECTURE_PATH):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("Intent Review", text)
+            self.assertIn("wip/hda-experiments-2026-08-24", text)
+        self.assertIn("POST /generate", README_PATH.read_text(encoding="utf-8"))
+        self.assertIn("there is no **Create HDA**", README_PATH.read_text(encoding="utf-8"))
+
+
+class ControllerNullPrecedenceTests(unittest.TestCase):
+    def test_explicit_no_new_nodes_overrides_the_controller_preference_in_generate_and_review(self):
+        from houdini_local_agent.prompts import REVIEW_SYSTEM_PROMPT, SYSTEM_PROMPT
+
+        self.assertIn("user says not to create nodes", SYSTEM_PROMPT)
+        self.assertIn("add a Controller Null", SYSTEM_PROMPT)
+        self.assertIn("request to change one existing", REVIEW_SYSTEM_PROMPT)
+        self.assertIn("without creating a Controller Null", REVIEW_SYSTEM_PROMPT)
 
 
 class HdaRequirementLineageTests(unittest.TestCase):

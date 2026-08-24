@@ -42,7 +42,7 @@ class DevelopmentInstallTests(unittest.TestCase):
 
         self.assertEqual(root.tag, "pythonPanelDocument")
         self.assertEqual(interface.get("name"), "houdini_local_agent_experimental")
-        self.assertIn("Houdini Local Agent [EXPERIMENTAL]", interface.get("label"))
+        self.assertEqual(interface.get("label"), "Houdini Local Agent")
         self.assertIn("onCreateInterface", script)
         self.assertIn("panel.create_panel", script)
         self.assertNotIn("execute_operations", script)

@@ -14,7 +14,10 @@ PLAN_OUTPUT_TOKEN_LIMIT = 700
 STAGE_PATCH_OUTPUT_TOKEN_LIMIT = 2200
 STAGE_PATCH_RETRY_OUTPUT_TOKEN_LIMIT = 3200
 STAGE_SPLIT_OUTPUT_TOKEN_LIMIT = 700
-FULL_PATCH_REPAIR_OUTPUT_TOKEN_LIMIT = 4200
+# The direct simple-agent path intentionally has one bounded complete-PATCH
+# budget. Requests that exceed it must be split by the user rather than routed
+# into the parked staged-generation experiment.
+SIMPLE_PATCH_OUTPUT_TOKEN_LIMIT = 4200
 REVIEW_OUTPUT_TOKEN_LIMIT = 900
 FOLLOWUP_OUTPUT_TOKEN_LIMIT = 500
 
@@ -165,7 +168,7 @@ def generate_patch(
         response_model=AgentResponse,
         model=model,
         think=False,
-        output_token_limit=FULL_PATCH_REPAIR_OUTPUT_TOKEN_LIMIT,
+        output_token_limit=SIMPLE_PATCH_OUTPUT_TOKEN_LIMIT,
     )
 
 

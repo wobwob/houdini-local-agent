@@ -1343,10 +1343,15 @@ class HdaStageDependencyTests(unittest.TestCase):
 
 
 class StagedPanelSourceTests(unittest.TestCase):
-    def test_panel_uses_automatic_stages_and_followups_without_auto_execution(self):
+    def test_staged_implementation_is_parked_outside_normal_generate_without_auto_execution(self):
         source = PANEL_PATH.read_text(encoding="utf-8")
+        generate_method = source.split("    def _generate", 1)[1].split(
+            "    def _capture_generated_patch_context", 1
+        )[0]
 
-        self.assertIn('QtCore.QUrl("%s/plan" % LOCAL_AGENT_URL)', source)
+        self.assertIn('QtCore.QUrl("%s/generate" % LOCAL_AGENT_URL)', generate_method)
+        self.assertNotIn('QtCore.QUrl("%s/plan" % LOCAL_AGENT_URL)', generate_method)
+        self.assertNotIn("_handle_plan_reply(", generate_method)
         self.assertIn('endpoint="generate-stage"', source)
         self.assertIn('endpoint="repair-stage"', source)
         self.assertIn('"%s/repair-stage-bridge" % LOCAL_AGENT_URL', source)
