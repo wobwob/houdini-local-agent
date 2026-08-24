@@ -75,6 +75,154 @@ class ModelValidationTests(unittest.TestCase):
             ["Operation 0: unknown or forward ref 'scale_body'"],
         )
 
+    def test_creation_precedes_every_symbolic_connection_use(self):
+        invalid = AgentResponse.model_validate(
+            {
+                "message": "Create a simple chain.",
+                "patch": [
+                    {"action": "create_node", "id": "body", "node_type_name": "box"},
+                    {
+                        "action": "connect_nodes",
+                        "source": {"ref": "body"},
+                        "target": {"ref": "move_body"},
+                        "replace_existing": False,
+                    },
+                    {"action": "create_node", "id": "move_body", "node_type_name": "xform"},
+                ],
+            }
+        )
+        valid = AgentResponse.model_validate(
+            {
+                "message": "Create a simple chain.",
+                "patch": [
+                    {"action": "create_node", "id": "body", "node_type_name": "box"},
+                    {"action": "create_node", "id": "move_body", "node_type_name": "xform"},
+                    {
+                        "action": "connect_nodes",
+                        "source": {"ref": "body"},
+                        "target": {"ref": "move_body"},
+                        "replace_existing": False,
+                    },
+                ],
+            }
+        )
+
+        self.assertEqual(
+            validate_local_semantics(invalid),
+            ["Operation 1: unknown or forward ref 'move_body'"],
+        )
+        self.assertEqual(validate_local_semantics(valid), [])
+
+    def test_network_editor_positions_match_classic_bridge_two_coordinate_contract(self):
+        with self.assertRaises(ValidationError):
+            AgentResponse.model_validate(
+                {
+                    "message": "Place the generated node.",
+                    "patch": [
+                        {"action": "create_node", "id": "body", "node_type_name": "box"},
+                        {
+                            "action": "set_node_position",
+                            "node": {"ref": "body"},
+                            "position": [0.0, -2.5, 0.0],
+                        },
+                    ],
+                }
+            )
+
+        result = AgentResponse.model_validate(
+            {
+                "message": "Place the generated node.",
+                "patch": [
+                    {"action": "create_node", "id": "body", "node_type_name": "box"},
+                    {
+                        "action": "set_node_position",
+                        "node": {"ref": "body"},
+                        "position": [0.0, -2.5],
+                    },
+                ],
+            }
+        )
+        self.assertEqual(validate_local_semantics(result), [])
+
+    def test_controller_spare_parameters_require_interface_installation_before_use(self):
+        before_install = AgentResponse.model_validate(
+            {
+                "message": "Build a controlled box.",
+                "patch": [
+                    {"action": "create_node", "id": "controller", "node_type_name": "null"},
+                    {
+                        "action": "set_parameter",
+                        "node": {"ref": "controller"},
+                        "parameter": "width",
+                        "value": 2.0,
+                    },
+                    {
+                        "action": "install_node_parameter_interface",
+                        "node": {"ref": "controller"},
+                        "templates": [
+                            {"type": "float", "name": "width", "label": "Width", "default": 2.0}
+                        ],
+                    },
+                ],
+            }
+        )
+        after_install = AgentResponse.model_validate(
+            {
+                "message": "Build a controlled box.",
+                "patch": [
+                    {"action": "create_node", "id": "controller", "node_type_name": "null"},
+                    {
+                        "action": "install_node_parameter_interface",
+                        "node": {"ref": "controller"},
+                        "templates": [
+                            {"type": "float", "name": "width", "label": "Width", "default": 2.0}
+                        ],
+                    },
+                    {
+                        "action": "set_parameter",
+                        "node": {"ref": "controller"},
+                        "parameter": "width",
+                        "value": 2.0,
+                    },
+                ],
+            }
+        )
+
+        self.assertIn(
+            "must be installed with install_node_parameter_interface before use",
+            "\n".join(validate_local_semantics(before_install)),
+        )
+        self.assertEqual(validate_local_semantics(after_install), [])
+
+    def test_controller_channel_expression_string_requires_set_expression(self):
+        result = AgentResponse.model_validate(
+            {
+                "message": "Build a controlled box.",
+                "patch": [
+                    {"action": "create_node", "id": "controller", "node_type_name": "null"},
+                    {
+                        "action": "install_node_parameter_interface",
+                        "node": {"ref": "controller"},
+                        "templates": [
+                            {"type": "float", "name": "width", "label": "Width"}
+                        ],
+                    },
+                    {"action": "create_node", "id": "box", "node_type_name": "box"},
+                    {
+                        "action": "set_parameter",
+                        "node": {"ref": "box"},
+                        "parameter": "size",
+                        "value": "$ch('../CONTROLLER/width')",
+                    },
+                ],
+            }
+        )
+
+        self.assertIn(
+            "must use set_expression, not set_parameter",
+            "\n".join(validate_local_semantics(result)),
+        )
+
     def test_duplicate_create_ids_are_reported(self):
         result = AgentResponse.model_validate(
             {
@@ -142,6 +290,27 @@ class ModelValidationTests(unittest.TestCase):
                                     "name": "width",
                                     "label": "Width",
                                     "help": None,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+
+        with self.assertRaises(ValidationError):
+            AgentResponse.model_validate(
+                {
+                    "message": "Invalid nullable controller field.",
+                    "patch": [
+                        {
+                            "action": "install_node_parameter_interface",
+                            "node": {"path": "CONTROLLER"},
+                            "templates": [
+                                {
+                                    "type": "float",
+                                    "name": "width",
+                                    "label": "Width",
+                                    "min_strict": None,
                                 }
                             ],
                         }

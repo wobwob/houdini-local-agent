@@ -102,7 +102,10 @@ class ModelingRequirementRequestTests(unittest.TestCase):
             feedback={"source": "bridge_check", "check_error": "ty is unavailable"},
         )
 
-        with patch("houdini_local_agent.service.generate_patch", return_value=generated_result()) as mocked:
+        with patch(
+            "houdini_local_agent.service.generate_structured_response",
+            return_value=generated_result(),
+        ) as mocked:
             repair(request)
 
         prompt = mocked.call_args.kwargs["user_prompt"]

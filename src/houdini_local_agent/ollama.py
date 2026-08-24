@@ -18,6 +18,11 @@ STAGE_SPLIT_OUTPUT_TOKEN_LIMIT = 700
 # budget. Requests that exceed it must be split by the user rather than routed
 # into the parked staged-generation experiment.
 SIMPLE_PATCH_OUTPUT_TOKEN_LIMIT = 4200
+# A direct Bridge Repair must return a complete replacement PATCH. Keep its
+# normal budget aligned with the simple direct path, but permit one larger,
+# explicitly named retry only after Ollama reports a length stop.
+DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT = SIMPLE_PATCH_OUTPUT_TOKEN_LIMIT
+DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT = 7200
 REVIEW_OUTPUT_TOKEN_LIMIT = 900
 FOLLOWUP_OUTPUT_TOKEN_LIMIT = 500
 

@@ -498,6 +498,63 @@ class CheckLifecycleTests(unittest.TestCase):
         self.assertIn("Local semantic validation 2 failed", lifecycle.auto_validation_text)
         self.assertIn("Local semantic validation 3 passed", lifecycle.auto_validation_text)
 
+    def test_repeated_normalized_semantic_errors_are_detectable_before_retrying(self):
+        lifecycle = CheckLifecycle()
+        lifecycle.record_generated_patch(
+            [],
+            GeneratedPatchContext("/obj/geo1"),
+            original_context="Houdini network context",
+            original_request="Create a simple chain.",
+            semantic_errors=["Operation 1: unknown or forward ref 'move_body'"],
+        )
+        lifecycle.start_auto_semantic_repair(origin="generated")
+        lifecycle.begin_auto_semantic_repair()
+
+        repeated = lifecycle.record_repaired_patch(
+            [], semantic_errors=["Operation 4: unknown or forward ref 'move_body'"]
+        )
+
+        self.assertTrue(repeated)
+        self.assertTrue(lifecycle.semantic_repair_repeated)
+        self.assertFalse(lifecycle.can_check)
+
+    def test_bridge_diagnostics_are_retained_for_direct_metadata_grounding(self):
+        lifecycle = CheckLifecycle()
+        self._record_generated_patch(lifecycle)
+
+        lifecycle.record_check_result(
+            "✗ PREFLIGHT FAILED",
+            passed=False,
+            diagnostics=[
+                {
+                    "operation_index": 1,
+                    "action": "set_parameter",
+                    "message": "Unknown parameter.",
+                }
+            ],
+        )
+        lifecycle.record_houdini_capability_grounding(
+            ["box — 3 parameter tuples inspected"]
+        )
+
+        self.assertEqual(lifecycle.bridge_diagnostics[0]["operation_index"], 1)
+        self.assertIn("box — 3 parameter tuples inspected", lifecycle.houdini_capability_summaries)
+
+    def test_direct_bridge_repair_output_retry_is_visible_without_consuming_semantic_attempts(self):
+        lifecycle = CheckLifecycle()
+        self._record_generated_patch(lifecycle)
+        lifecycle.start_auto_bridge_validation(origin="generated")
+        lifecycle.record_check_result("✗ PREFLIGHT FAILED", passed=False)
+        lifecycle.record_auto_bridge_check_result("✗ PREFLIGHT FAILED", passed=False)
+        lifecycle.begin_auto_bridge_repair()
+
+        lifecycle.record_bridge_repair_output_retry(normal_budget=4200, expanded_budget=7200)
+
+        self.assertEqual(lifecycle.auto_bridge_repair_attempts, 1)
+        self.assertEqual(lifecycle.auto_semantic_repair_attempts, 0)
+        self.assertIn("Bridge Repair output truncated at 4200", lifecycle.auto_validation_text)
+        self.assertIn("Retrying once with 7200", lifecycle.auto_validation_text)
+
     def test_one_semantic_repair_then_pass_enters_bridge_check(self):
         lifecycle = CheckLifecycle()
         lifecycle.record_generated_patch(

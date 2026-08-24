@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any, Literal, Mapping
 
 from .bridge_check import GeneratedPatchContext
@@ -17,6 +18,19 @@ MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION = 6
 REPAIR_LIMIT_MESSAGE = "Repair attempt limit reached. Generate a fresh proposal or adjust the request."
 RepairSource = Literal["local_semantic_validation", "bridge_check", "intent_review"]
 ProposalStatus = Literal["idle", "preparing", "ready", "needs_attention", "executed", "execution_failed"]
+
+
+def _semantic_error_signature(errors: list[str]) -> tuple[str, ...]:
+    """Normalize only volatile operation prefixes for a bounded repeat guard."""
+    return tuple(
+        sorted(
+            {
+                re.sub(r"^Operation\s+\d+:\s*", "", error).strip()
+                for error in errors
+                if isinstance(error, str) and error.strip()
+            }
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -45,6 +59,8 @@ class CheckLifecycle:
     original_requirements: RequirementSelection | None = None
     original_hda_environment: HdaEnvironment | None = None
     latest_check_error: str | None = None
+    bridge_diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    houdini_capability_summaries: list[str] = field(default_factory=list)
     repair_feedback: RepairFeedback | None = None
     local_semantic_errors: list[str] = field(default_factory=list)
     repair_attempts: int = 0
@@ -57,6 +73,8 @@ class CheckLifecycle:
     auto_validation_text: str = "Waiting for generated PATCH."
     auto_validation_events: list[str] = field(default_factory=list)
     last_auto_bridge_error: str | None = None
+    last_semantic_error_signature: tuple[str, ...] | None = None
+    semantic_repair_repeated: bool = False
     repair_in_progress: bool = False
     houdini_check_text: str = "Not run"
     houdini_check_passed: bool = False
@@ -238,6 +256,8 @@ class CheckLifecycle:
         self.original_requirements = None
         self.original_hda_environment = None
         self.latest_check_error = None
+        self.bridge_diagnostics = []
+        self.houdini_capability_summaries = []
         self.repair_feedback = None
         self.local_semantic_errors = []
         self.repair_attempts = 0
@@ -250,6 +270,8 @@ class CheckLifecycle:
         self.auto_validation_text = "Waiting for generated PATCH."
         self.auto_validation_events = []
         self.last_auto_bridge_error = None
+        self.last_semantic_error_signature = None
+        self.semantic_repair_repeated = False
         self.repair_in_progress = False
         self.houdini_check_text = "Not run"
         self.houdini_check_passed = False
@@ -293,6 +315,12 @@ class CheckLifecycle:
             raise ValueError("Create HDA proposals require trusted Houdini extension metadata.")
         self.latest_check_error = None
         self.local_semantic_errors = list(semantic_errors or [])
+        self.last_semantic_error_signature = _semantic_error_signature(
+            self.local_semantic_errors
+        ) or None
+        self.semantic_repair_repeated = False
+        self.bridge_diagnostics = []
+        self.houdini_capability_summaries = []
         self.houdini_check_text = "Not run"
         self.houdini_check_passed = False
         self.checked_revision = None
@@ -592,8 +620,15 @@ class CheckLifecycle:
             self.proposal_status_detail = "Checking against Houdini…"
         self._reset_intent_review()
 
-    def record_check_result(self, text: str, *, passed: bool) -> None:
+    def record_check_result(
+        self,
+        text: str,
+        *,
+        passed: bool,
+        diagnostics: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.latest_check_error = None if passed else text
+        self.bridge_diagnostics = [] if passed else list(diagnostics or [])
         self.repair_feedback = (
             None if passed else RepairFeedback(source="bridge_check", payload=text)
         )
@@ -612,6 +647,25 @@ class CheckLifecycle:
             return
         self.houdini_check_text = text
 
+    def record_houdini_capability_grounding(self, summaries: list[str]) -> None:
+        """Retain concise read-only discovery facts for Diagnostics only."""
+        self.houdini_capability_summaries = list(summaries)
+        if not summaries:
+            return
+        self.auto_validation_events.append("Installed Houdini grounding:")
+        self.auto_validation_events.extend("  - %s" % summary for summary in summaries)
+        self._render_auto_validation_text()
+
+    def record_bridge_repair_output_retry(
+        self, *, normal_budget: int, expanded_budget: int
+    ) -> None:
+        """Show a bounded transport retry without retaining model output."""
+        self.auto_validation_events.append(
+            "Bridge Repair output truncated at %d. Retrying once with %d."
+            % (normal_budget, expanded_budget)
+        )
+        self._render_auto_validation_text()
+
     def begin_repair(self) -> int:
         """Record one user-initiated repair request and return its attempt number."""
         if not self.can_repair:
@@ -625,7 +679,7 @@ class CheckLifecycle:
         patch: list[Any],
         *,
         semantic_errors: list[str] | None = None,
-    ) -> None:
+    ) -> bool:
         """Replace the proposal exactly as returned by Qwen and reset Check."""
         if (
             self.generated_context is None
@@ -642,6 +696,15 @@ class CheckLifecycle:
         self.proposal_revision += 1
         self.latest_check_error = None
         self.local_semantic_errors = list(semantic_errors or [])
+        signature = _semantic_error_signature(self.local_semantic_errors)
+        self.semantic_repair_repeated = bool(
+            signature
+            and self.last_semantic_error_signature is not None
+            and signature == self.last_semantic_error_signature
+        )
+        self.last_semantic_error_signature = signature or None
+        self.bridge_diagnostics = []
+        self.houdini_capability_summaries = []
         self.repair_feedback = (
             RepairFeedback(
                 source="local_semantic_validation",
@@ -661,6 +724,7 @@ class CheckLifecycle:
             else "Preparing repaired PATCH…"
         )
         self._reset_intent_review()
+        return self.semantic_repair_repeated
 
     def finish_repair_request(self) -> None:
         """Re-enable a remaining manual repair attempt after a request completes."""
@@ -722,6 +786,8 @@ class CheckLifecycle:
         self.original_requirements = None
         self.original_hda_environment = None
         self.latest_check_error = None
+        self.bridge_diagnostics = []
+        self.houdini_capability_summaries = []
         self.repair_feedback = None
         self.local_semantic_errors = []
         self.repair_in_progress = False
@@ -732,6 +798,8 @@ class CheckLifecycle:
         self.auto_validation_events = [text]
         self.auto_validation_text = "HOUDINI VALIDATION\n\n%s" % text
         self.last_auto_bridge_error = None
+        self.last_semantic_error_signature = None
+        self.semantic_repair_repeated = False
         self.execution_in_progress = False
         self.execution_attempted = False
         self.execution_text = "Not run"

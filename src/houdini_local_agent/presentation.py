@@ -30,6 +30,7 @@ class GenerationDisplay:
     status_text: str
     has_semantic_errors: bool
     semantic_errors: list[str]
+    bridge_repair_output_retry: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,7 @@ def build_generation_display(payload: object) -> GenerationDisplay:
     message = result.get("message")
     patch = result.get("patch")
     semantic_errors = payload.get("semantic_errors")
+    retry_payload = payload.get("bridge_repair_output_retry")
     if not isinstance(message, str):
         raise ValueError("Generate response result is missing its message.")
     if not isinstance(patch, list):
@@ -124,6 +126,22 @@ def build_generation_display(payload: object) -> GenerationDisplay:
         isinstance(error, str) for error in semantic_errors
     ):
         raise ValueError("Generate response semantic_errors must be a list of strings.")
+    bridge_repair_output_retry: tuple[int, int] | None = None
+    if retry_payload is not None:
+        if not isinstance(retry_payload, Mapping):
+            raise ValueError("Generate response bridge_repair_output_retry must be an object.")
+        normal_budget = retry_payload.get("normal_output_token_limit")
+        expanded_budget = retry_payload.get("expanded_output_token_limit")
+        if (
+            isinstance(normal_budget, bool)
+            or not isinstance(normal_budget, int)
+            or normal_budget <= 0
+            or isinstance(expanded_budget, bool)
+            or not isinstance(expanded_budget, int)
+            or expanded_budget <= normal_budget
+        ):
+            raise ValueError("Generate response bridge repair retry budgets are invalid.")
+        bridge_repair_output_retry = (normal_budget, expanded_budget)
 
     patch_text = json.dumps(patch, indent=2, sort_keys=True, ensure_ascii=False)
     status_lines = [
@@ -139,12 +157,22 @@ def build_generation_display(payload: object) -> GenerationDisplay:
         status_lines.extend(["✗ Reported errors", *["- %s" % error for error in semantic_errors]])
     else:
         status_lines.append("✓ Passed")
+    if bridge_repair_output_retry is not None:
+        status_lines.extend(
+            [
+                "",
+                "BRIDGE REPAIR OUTPUT RETRY",
+                "Bridge Repair output truncated at %d. Retried once with %d."
+                % bridge_repair_output_retry,
+            ]
+        )
     return GenerationDisplay(
         patch=patch,
         patch_text=patch_text,
         status_text="\n".join(status_lines),
         has_semantic_errors=bool(semantic_errors),
         semantic_errors=list(semantic_errors),
+        bridge_repair_output_retry=bridge_repair_output_retry,
     )
 
 

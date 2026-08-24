@@ -32,6 +32,7 @@ class PanelSafetyTests(unittest.TestCase):
             "setDisplayFlag(",
             "setRenderFlag(",
             "setParmTemplateGroup(",
+            "layoutChildren(",
         ):
             self.assertNotIn(mutation_call, source)
 
@@ -68,6 +69,30 @@ class PanelSafetyTests(unittest.TestCase):
         self.assertIn("record_auto_intent_review_result", source)
         self.assertIn("mark_auto_preparation_ready", source)
         self.assertNotIn("self._schedule_execute()", source)
+
+    def test_direct_check_has_a_second_local_semantic_gate_before_classic_bridge_import(self):
+        source = PANEL_PATH.read_text(encoding="utf-8")
+        check_flow = source.split("    def _run_check(", 1)[1].split(
+            "    def _schedule_execute", 1
+        )[0]
+
+        self.assertIn("if self._check_lifecycle.local_semantic_errors:", check_flow)
+        self.assertIn("Local Semantic Validation must pass before Bridge Check.", check_flow)
+        self.assertLess(
+            check_flow.index("if self._check_lifecycle.local_semantic_errors:"),
+            check_flow.index("from houdini_chat_bridge.executor import execute_operations"),
+        )
+
+    def test_direct_bridge_repair_collects_read_only_grounding_without_staged_flow(self):
+        source = PANEL_PATH.read_text(encoding="utf-8")
+        repair_flow = source.split("    def _start_repair(", 1)[1].split(
+            "    def _handle_repair_reply", 1
+        )[0]
+
+        self.assertIn("affected_planned_sop_type_names", repair_flow)
+        self.assertIn("_affected_existing_sop_type_names", repair_flow)
+        self.assertIn('"houdini_capabilities"', repair_flow)
+        self.assertNotIn("_start_stage_bridge_repair(", repair_flow)
 
     def test_normal_ui_uses_collapsed_diagnostics_for_manual_controls(self):
         source = PANEL_PATH.read_text(encoding="utf-8")

@@ -1,4 +1,5 @@
 import math
+import re
 from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -104,6 +105,8 @@ class CreateNode(StrictModel):
 
     position: Optional[list[float]] = Field(
         default=None,
+        min_length=2,
+        max_length=2,
         description="Houdini Network Editor [x, y] position."
     )
 
@@ -178,7 +181,7 @@ class DisconnectInput(StrictModel):
 class SetNodePosition(StrictModel):
     action: Literal["set_node_position"]
     node: NodeRef
-    position: list[float]
+    position: list[float] = Field(min_length=2, max_length=2)
 
 
 class SetNodeComment(StrictModel):
@@ -306,6 +309,135 @@ class InstallHdaParameterInterface(StrictModel):
     mode: Literal["replace"] = "replace"
 
 
+# These templates intentionally mirror Classic Bridge's *ordinary node* spare
+# parameter interface, which is deliberately different from the HDA-definition
+# interface above.  In particular, it has no ``mode``, ``components``, help,
+# hidden, or tag fields.  Controller Nulls use this action.
+class NodeParameterTemplateBase(StrictModel):
+    name: str
+    label: str
+
+
+class NodeFolderParameterTemplate(NodeParameterTemplateBase):
+    type: Literal["folder"]
+    children: list["NodeParameterTemplate"]
+
+
+class NodeFloatParameterTemplate(NodeParameterTemplateBase):
+    type: Literal["float"]
+    default: float = None
+    min: float = None
+    max: float = None
+    min_strict: bool = None
+    max_strict: bool = None
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "NodeFloatParameterTemplate":
+        if self.min is not None and self.max is not None and self.min > self.max:
+            raise ValueError("min cannot be greater than max.")
+        return self
+
+
+class NodeIntParameterTemplate(NodeParameterTemplateBase):
+    type: Literal["int"]
+    default: int = None
+    min: int = None
+    max: int = None
+    min_strict: bool = None
+    max_strict: bool = None
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "NodeIntParameterTemplate":
+        if self.min is not None and self.max is not None and self.min > self.max:
+            raise ValueError("min cannot be greater than max.")
+        return self
+
+
+class NodeToggleParameterTemplate(NodeParameterTemplateBase):
+    type: Literal["toggle"]
+    default: bool = None
+
+
+class NodeStringParameterTemplate(NodeParameterTemplateBase):
+    type: Literal["string"]
+    default: str = None
+
+
+class NodeMenuItem(StrictModel):
+    value: str
+    label: str
+
+
+class NodeMenuParameterTemplate(NodeParameterTemplateBase):
+    type: Literal["menu"]
+    items: list[NodeMenuItem] = None
+    menu_items: list[str] = None
+    menu_labels: list[str] = None
+    default: str | int = None
+
+    @model_validator(mode="after")
+    def validate_menu_shape(self) -> "NodeMenuParameterTemplate":
+        explicit_items = self.menu_items is not None
+        explicit_labels = self.menu_labels is not None
+        if explicit_items != explicit_labels:
+            raise ValueError("menu templates require both menu_items and menu_labels.")
+        if explicit_items:
+            if self.items is not None:
+                raise ValueError("menu templates cannot mix items with menu_items/menu_labels.")
+            if not self.menu_items or not self.menu_labels:
+                raise ValueError("menu_items and menu_labels must be non-empty.")
+            if len(self.menu_items) != len(self.menu_labels):
+                raise ValueError("menu_items and menu_labels must have the same length.")
+            if self.default is not None:
+                if isinstance(self.default, bool) or not isinstance(self.default, int):
+                    raise ValueError("explicit menu default must be an integer index.")
+                if not 0 <= self.default < len(self.menu_items):
+                    raise ValueError("explicit menu default index is outside the available range.")
+            return self
+        if not self.items:
+            raise ValueError("menu templates require a non-empty items list.")
+        if self.default is not None:
+            values = {item.value for item in self.items}
+            if not isinstance(self.default, str) or self.default not in values:
+                raise ValueError("menu default must be one of its item values.")
+        return self
+
+
+class NodeRampPoint(StrictModel):
+    position: float
+    value: float
+    basis: str
+
+
+class NodeRampParameterTemplate(NodeParameterTemplateBase):
+    type: Literal["ramp"]
+    ramp_type: Literal["float"]
+    default: list[NodeRampPoint]
+
+
+NodeParameterTemplate = Annotated[
+    Union[
+        NodeFolderParameterTemplate,
+        NodeFloatParameterTemplate,
+        NodeIntParameterTemplate,
+        NodeToggleParameterTemplate,
+        NodeStringParameterTemplate,
+        NodeMenuParameterTemplate,
+        NodeRampParameterTemplate,
+    ],
+    Field(discriminator="type"),
+]
+NodeFolderParameterTemplate.model_rebuild()
+
+
+class InstallNodeParameterInterface(StrictModel):
+    """Classic Bridge spare-parameter installation for an ordinary node."""
+
+    action: Literal["install_node_parameter_interface"]
+    node: NodeRef
+    templates: list[NodeParameterTemplate]
+
+
 class CreateNetworkBox(StrictModel):
     action: Literal["create_network_box"]
     id: Optional[str] = Field(
@@ -385,6 +517,7 @@ Operation = Annotated[
         SetNodeComment,
         CreateHda,
         InstallHdaParameterInterface,
+        InstallNodeParameterInterface,
         CreateNetworkBox,
         AddNodesToNetworkBox,
         SetDisplayFlag,
@@ -449,6 +582,13 @@ class HoudiniParameterTupleCapability(StrictModel):
     parameter_type: str | None = Field(default=None, max_length=64)
 
 
+class HoudiniOperatorCandidateCapability(StrictModel):
+    """One installed SOP candidate offered only when an exact lookup failed."""
+
+    actual_type_name: str = Field(min_length=1, max_length=256)
+    type_label: str | None = Field(default=None, max_length=256)
+
+
 class HoudiniNodeTypeCapability(StrictModel):
     """Exact installed-Houdini SOP type lookup supplied by trusted panel code."""
 
@@ -460,14 +600,17 @@ class HoudiniNodeTypeCapability(StrictModel):
     parameter_tuples: list[HoudiniParameterTupleCapability] = Field(
         default_factory=list, max_length=256
     )
+    operator_candidates: list[HoudiniOperatorCandidateCapability] = Field(
+        default_factory=list, max_length=5
+    )
 
     @model_validator(mode="after")
     def validate_lookup_consistency(self) -> "HoudiniNodeTypeCapability":
         if self.exists and self.actual_type_name is None:
             raise ValueError("An installed node type requires its actual type name.")
-        if not self.exists and (
-            self.actual_type_name is not None or self.parameter_tuples
-        ):
+        if self.exists and self.operator_candidates:
+            raise ValueError("An installed node type cannot contain replacement candidates.")
+        if not self.exists and (self.actual_type_name is not None or self.parameter_tuples):
             raise ValueError("A missing node type cannot contain installed metadata.")
         return self
 
@@ -546,6 +689,41 @@ def validate_local_semantics(result: AgentResponse) -> list[str]:
     planned_node_parents: dict[str, str | None] = {}
     planned_network_box_parents: dict[str, str | None] = {}
     converted_hda_assets: dict[str, int] = {}
+    declared_interface_controls: dict[str, set[str]] = {}
+    installed_interface_controls: dict[str, set[str]] = {}
+
+    def interface_leaf_names(templates: list[NodeParameterTemplate]) -> set[str]:
+        names: set[str] = set()
+        for template in templates:
+            if isinstance(template, NodeFolderParameterTemplate):
+                names.update(interface_leaf_names(template.children))
+            else:
+                names.add(template.name)
+        return names
+
+    # This intentionally looks ahead only at metadata declared by the PATCH,
+    # not at installed Houdini parameters.  It lets us catch a deterministic
+    # ordering error: a planned spare parameter being used before its own
+    # install_node_parameter_interface operation.
+    for operation in result.patch:
+        if (
+            isinstance(operation, InstallNodeParameterInterface)
+            and isinstance(operation.node, CreatedNode)
+        ):
+            declared_interface_controls.setdefault(operation.node.ref, set()).update(
+                interface_leaf_names(operation.templates)
+            )
+
+    planned_node_type_declarations = {
+        operation.id: operation.node_type_name
+        for operation in result.patch
+        if isinstance(operation, CreateNode)
+    }
+    controller_interface_nodes = {
+        node_id
+        for node_id, controls in declared_interface_controls.items()
+        if controls and planned_node_type_declarations.get(node_id) == "null"
+    }
 
     def check_node_ref(ref: NodeRef, operation_index: int) -> None:
         if isinstance(ref, CreatedNode):
@@ -684,10 +862,44 @@ def validate_local_semantics(result: AgentResponse) -> list[str]:
 
         elif isinstance(operation, SetParameter):
             check_node_ref(operation.node, index)
+            if isinstance(operation.node, CreatedNode):
+                declared_controls = declared_interface_controls.get(operation.node.ref, set())
+                installed_controls = installed_interface_controls.get(operation.node.ref, set())
+                if (
+                    operation.parameter in declared_controls
+                    and operation.parameter not in installed_controls
+                ):
+                    errors.append(
+                        "Operation %d: planned custom parameter '%s' on node '%s' "
+                        "must be installed with install_node_parameter_interface before use."
+                        % (index, operation.parameter, operation.node.ref)
+                    )
+            if (
+                controller_interface_nodes
+                and isinstance(operation.value, str)
+                and re.match(r"^\s*\$?ch\s*\(", operation.value)
+            ):
+                errors.append(
+                    "Operation %d: controller-driven channel expressions must use "
+                    "set_expression, not set_parameter."
+                    % index
+                )
             report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
 
         elif isinstance(operation, SetExpression):
             check_node_ref(operation.node, index)
+            if isinstance(operation.node, CreatedNode):
+                declared_controls = declared_interface_controls.get(operation.node.ref, set())
+                installed_controls = installed_interface_controls.get(operation.node.ref, set())
+                if (
+                    operation.parameter in declared_controls
+                    and operation.parameter not in installed_controls
+                ):
+                    errors.append(
+                        "Operation %d: planned custom parameter '%s' on node '%s' "
+                        "must be installed with install_node_parameter_interface before use."
+                        % (index, operation.parameter, operation.node.ref)
+                    )
             report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
 
         elif isinstance(operation, ConnectNodes):
@@ -742,6 +954,14 @@ def validate_local_semantics(result: AgentResponse) -> list[str]:
                     "an internal node was modified",
                     allow_asset=operation.node.ref,
                 )
+
+        elif isinstance(operation, InstallNodeParameterInterface):
+            check_node_ref(operation.node, index)
+            if isinstance(operation.node, CreatedNode) and known_ids.get(operation.node.ref) == "node":
+                installed_interface_controls.setdefault(operation.node.ref, set()).update(
+                    interface_leaf_names(operation.templates)
+                )
+            report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
 
         elif isinstance(operation, SetDisplayFlag):
             check_node_ref(operation.node, index)

@@ -21,6 +21,8 @@ from .models import (
 )
 from .ollama import (
     DEFAULT_MODEL,
+    DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT,
+    DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT,
     FOLLOWUP_OUTPUT_TOKEN_LIMIT,
     OllamaRequestError,
     OllamaOutputTruncatedError,
@@ -91,9 +93,17 @@ class GenerateRequest(BaseModel):
         return self
 
 
+class BridgeRepairOutputRetry(BaseModel):
+    """One service-owned transport retry reported without model text."""
+
+    normal_output_token_limit: int = Field(gt=0)
+    expanded_output_token_limit: int = Field(gt=0)
+
+
 class GenerateResponse(BaseModel):
     result: AgentResponse
     semantic_errors: list[str] = Field(default_factory=list)
+    bridge_repair_output_retry: BridgeRepairOutputRetry | None = None
 
 
 class PlanRequest(BaseModel):
@@ -233,6 +243,7 @@ class RepairRequest(BaseModel):
     request: str
     requirements: ModelingRequirements = Field(default_factory=ModelingRequirements)
     hda_environment: HdaEnvironment | None = None
+    houdini_capabilities: HoudiniCapabilities | None = None
     patch: list[dict[str, Any]]
     feedback: RepairFeedback
     model: str = DEFAULT_MODEL
@@ -463,6 +474,11 @@ def repair(body: RepairRequest):
             patch=body.patch,
             errors=body.feedback.errors,
         )
+        request_response = lambda: _request_local_agent(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=body.model,
+        )
     elif isinstance(body.feedback, BridgeCheckRepairFeedback):
         system_prompt = REPAIR_SYSTEM_PROMPT
         user_prompt = build_repair_user_prompt(
@@ -472,6 +488,12 @@ def repair(body: RepairRequest):
             hda_environment=body.hda_environment,
             patch=body.patch,
             check_error=body.feedback.check_error,
+            houdini_capabilities=body.houdini_capabilities,
+        )
+        request_response = lambda: _request_direct_bridge_repair(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=body.model,
         )
     else:
         system_prompt = INTENT_REPAIR_SYSTEM_PROMPT
@@ -483,13 +505,14 @@ def repair(body: RepairRequest):
             patch=body.patch,
             intent_review=body.feedback.intent_review,
         )
-    return _run_endpoint(
-        "repair",
-        lambda: _request_local_agent(
+        request_response = lambda: _request_local_agent(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             model=body.model,
-        ),
+        )
+    return _run_endpoint(
+        "repair",
+        request_response,
     )
 
 
@@ -526,6 +549,57 @@ def _request_local_agent(*, system_prompt: str, user_prompt: str, model: str) ->
     return GenerateResponse(
         result=result,
         semantic_errors=validate_local_semantics(result),
+    )
+
+
+def _request_direct_bridge_repair(
+    *, system_prompt: str, user_prompt: str, model: str
+) -> GenerateResponse:
+    """Return one full direct Bridge Repair, retrying only a confirmed length stop."""
+    retry_used = False
+    try:
+        result = generate_structured_response(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_model=AgentResponse,
+            model=model,
+            think=False,
+            output_token_limit=DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT,
+        )
+    except OllamaOutputTruncatedError as first_error:
+        retry_used = True
+        try:
+            result = generate_structured_response(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=AgentResponse,
+                model=model,
+                think=False,
+                output_token_limit=DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT,
+            )
+        except OllamaOutputTruncatedError as second_error:
+            raise OllamaOutputTruncatedError(
+                "Bridge Repair output truncated at %d. Retrying once with %d. "
+                "Bridge Repair output truncated again at %d; proposal needs attention."
+                % (
+                    DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT,
+                    DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT,
+                    DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT,
+                ),
+                log_detail="first=%s; second=%s"
+                % (first_error.log_detail, second_error.log_detail),
+            ) from second_error
+    return GenerateResponse(
+        result=result,
+        semantic_errors=validate_local_semantics(result),
+        bridge_repair_output_retry=(
+            BridgeRepairOutputRetry(
+                normal_output_token_limit=DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT,
+                expanded_output_token_limit=DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT,
+            )
+            if retry_used
+            else None
+        ),
     )
 
 

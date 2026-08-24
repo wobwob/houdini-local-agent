@@ -113,7 +113,7 @@ class EndpointErrorModelTests(unittest.TestCase):
                 patch=[],
                 check_error="Bridge Check failed.",
             ),
-            "houdini_local_agent.service.generate_patch",
+            "houdini_local_agent.service.generate_structured_response",
         )
         self._assert_known_model_failure(
             review,

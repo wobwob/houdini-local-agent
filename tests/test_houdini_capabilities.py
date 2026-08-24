@@ -120,6 +120,45 @@ class InstalledHoudiniCapabilityTests(unittest.TestCase):
         self.assertFalse(result.exists)
         self.assertIsNone(result.actual_type_name)
         self.assertEqual(result.parameter_tuples, ())
+        self.assertEqual(result.operator_candidates, ())
+
+    def test_missing_type_uses_actual_installed_names_and_labels_for_candidates(self):
+        category = _FakeCategory(
+            {
+                "xform": _FakeNodeType("xform", []),
+                "other": _FakeNodeType("other", []),
+            }
+        )
+        category._node_types["xform"].description = lambda: "Transform Geometry"
+        discovery = InstalledSopCapabilityDiscovery(lambda: category)
+
+        result = discovery.discover("transform")
+
+        self.assertFalse(result.exists)
+        self.assertEqual(
+            [candidate.actual_type_name for candidate in result.operator_candidates],
+            ["xform"],
+        )
+        self.assertEqual(result.operator_candidates[0].type_label, "Transform Geometry")
+        self.assertIn("1 installed candidates supplied", capability_summary(result))
+
+    def test_operator_candidates_are_bounded_without_alias_tables(self):
+        category = _FakeCategory(
+            {
+                "op_%d" % index: _FakeNodeType("op_%d" % index, [])
+                for index in range(8)
+            }
+        )
+        for index, node_type in enumerate(category._node_types.values()):
+            node_type.description = lambda index=index: "Transform Variant %d" % index
+        discovery = InstalledSopCapabilityDiscovery(lambda: category)
+
+        result = discovery.discover("transform")
+        source = MODULE_PATH.read_text(encoding="utf-8")
+
+        self.assertLessEqual(len(result.operator_candidates), 5)
+        self.assertTrue(result.operator_candidates)
+        self.assertNotIn('"transform": "xform"', source)
 
     def test_session_cache_prevents_repeated_type_or_template_inspection(self):
         first = self.discovery.discover("fixture_shape")

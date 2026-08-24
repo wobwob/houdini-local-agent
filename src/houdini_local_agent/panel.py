@@ -72,6 +72,46 @@ _CURRENT_NETWORK_TOOLTIP = (
 _SELECTED_UPSTREAM_TOOLTIP = "Use the selected SOP node and its wired upstream dependencies."
 
 
+def _affected_existing_sop_type_names(
+    operations: list[Any], diagnostics: list[dict[str, Any]], parent: Any
+) -> list[str]:
+    """Read only the NodeType names of existing SOP targets in Bridge errors.
+
+    Planned refs are handled by ``affected_planned_sop_type_names``.  This
+    helper resolves only existing ``{"path": ...}`` targets, reads their
+    NodeType, and never instantiates or changes a Houdini node.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for diagnostic in diagnostics:
+        index = diagnostic.get("operation_index")
+        if not isinstance(index, int) or not 0 <= index < len(operations):
+            continue
+        operation = operations[index]
+        if not isinstance(operation, dict):
+            continue
+        references = [operation.get("node")]
+        if operation.get("action") == "connect_nodes":
+            references.extend([operation.get("source"), operation.get("target")])
+        for reference in references:
+            path = reference.get("path") if isinstance(reference, dict) else None
+            if not isinstance(path, str) or not path:
+                continue
+            try:
+                node = parent.node(path)
+                node_type = node.type() if node is not None else None
+                category = node_type.category() if node_type is not None else None
+                type_name = node_type.name() if node_type is not None else None
+                category_name = category.name() if category is not None else None
+            except Exception:
+                continue
+            if category_name != "Sop" or not isinstance(type_name, str) or type_name in seen:
+                continue
+            seen.add(type_name)
+            names.append(type_name)
+    return names
+
+
 def create_panel() -> QtWidgets.QWidget:
     """Create the Python Panel root widget on Houdini's main Qt thread."""
     return HoudiniLocalAgentPanel()
@@ -1366,6 +1406,16 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 or not self._check_lifecycle.is_current_proposal(proposal_revision)
             ):
                 return
+            # A queued or directly invoked Check must never bypass the local
+            # semantic gate.  Normal scheduling already enforces this, but the
+            # guard keeps Classic Bridge out of every invalid direct lineage.
+            if self._check_lifecycle.local_semantic_errors:
+                if automatic:
+                    self._check_lifecycle.finish_auto_preparation_failure(
+                        "Local Semantic Validation must pass before Bridge Check.",
+                        allow_manual_repair=False,
+                    )
+                return
             self._require_main_thread()
             generated_context = self._check_lifecycle.generated_context
             patch = self._check_lifecycle.patch
@@ -1385,8 +1435,20 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 execute_operations=execute_operations,
             )
             display = build_houdini_check_display(result)
+            diagnostics = (
+                extract_bridge_check_diagnostics(result) if not display.passed else []
+            )
             self._check_lifecycle.record_check_result(
-                display.status_text, passed=display.passed
+                display.status_text,
+                passed=display.passed,
+                diagnostics=[
+                    {
+                        "operation_index": diagnostic.operation_index,
+                        **({"action": diagnostic.action} if diagnostic.action else {}),
+                        "message": diagnostic.message,
+                    }
+                    for diagnostic in diagnostics
+                ],
             )
             if automatic:
                 self._check_lifecycle.record_auto_bridge_check_result(
@@ -1398,7 +1460,6 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 else:
                     staged = self._staged_generation
                     if staged is not None and staged.complete:
-                        diagnostics = extract_bridge_check_diagnostics(result)
                         operation_indices = [
                             diagnostic.operation_index
                             for diagnostic in diagnostics
@@ -1697,7 +1758,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             generated_context = self._check_lifecycle.generated_context
             if generated_context is None:
                 return
-            resolve_guarded_execution_root(
+            execution_parent = resolve_guarded_execution_root(
                 generated_context,
                 inspect_current_context=self._classic_current_context_inspector(),
                 resolve_node=hou.node,
@@ -1713,6 +1774,37 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 raise RuntimeError(
                     "The current Create HDA proposal has no trusted Houdini extension metadata."
                 )
+            installed_capabilities = []
+            if repair_feedback.source == "bridge_check":
+                affected_type_names = affected_planned_sop_type_names(
+                    self._check_lifecycle.patch,
+                    (
+                        item.get("operation_index")
+                        for item in self._check_lifecycle.bridge_diagnostics
+                        if isinstance(item, dict)
+                    ),
+                )
+                affected_type_names.extend(
+                    type_name
+                    for type_name in _affected_existing_sop_type_names(
+                        self._check_lifecycle.patch,
+                        self._check_lifecycle.bridge_diagnostics,
+                        execution_parent,
+                    )
+                    if type_name not in affected_type_names
+                )
+                if affected_type_names:
+                    try:
+                        installed_capabilities = self._houdini_capability_discovery.discover_many(
+                            affected_type_names
+                        )
+                    except Exception:
+                        # Grounding is advisory read-only metadata.  A failed
+                        # lookup must not prevent the ordinary direct repair.
+                        installed_capabilities = []
+                    self._check_lifecycle.record_houdini_capability_grounding(
+                        [capability_summary(item) for item in installed_capabilities]
+                    )
             proposal_revision = self._check_lifecycle.proposal_revision
             if automatic:
                 if repair_feedback.source == "local_semantic_validation":
@@ -1768,6 +1860,18 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                     ),
                     "patch": self._check_lifecycle.patch,
                     "feedback": feedback_payload,
+                    **(
+                        {
+                            "houdini_capabilities": {
+                                "node_types": [
+                                    capability.to_dict()
+                                    for capability in installed_capabilities
+                                ]
+                            }
+                        }
+                        if installed_capabilities
+                        else {}
+                    ),
                 }
             ).encode("utf-8")
         except HoudiniContextChangedError as error:
@@ -1840,11 +1944,17 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             display = build_generation_display(_json_reply(reply))
             self.patch_output.setPlainText(display.patch_text)
             self._set_local_validation(display.status_text)
+            if display.bridge_repair_output_retry is not None:
+                normal_budget, expanded_budget = display.bridge_repair_output_retry
+                self._check_lifecycle.record_bridge_repair_output_retry(
+                    normal_budget=normal_budget,
+                    expanded_budget=expanded_budget,
+                )
             # A complete-PATCH repair (manual fallback or Intent Repair) has no
             # trustworthy fragment provenance.  Do not route a later Check
             # through stale stage ownership metadata.
             self._staged_generation = None
-            self._check_lifecycle.record_repaired_patch(
+            repeated_semantic_errors = self._check_lifecycle.record_repaired_patch(
                 display.patch,
                 semantic_errors=display.semantic_errors,
             )
@@ -1857,6 +1967,11 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                     self._check_lifecycle.record_auto_intent_repair_success()
             if display.has_semantic_errors:
                 if automatic:
+                    if repeated_semantic_errors:
+                        self._check_lifecycle.finish_auto_preparation_failure(
+                            "Semantic repair repeated the same validation errors."
+                        )
+                        return
                     self._check_lifecycle.start_auto_semantic_repair(origin="repaired")
                     if self._check_lifecycle.can_auto_semantic_repair:
                         next_validation = "semantic_repair"
@@ -2477,6 +2592,20 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 MAX_AUTO_INTENT_REPAIR_ATTEMPTS,
                 self._check_lifecycle.repair_attempts,
                 MAX_MANUAL_REPAIR_ATTEMPTS,
+            )
+            + (
+                "\nInstalled Houdini grounding:\n"
+                + "\n".join(
+                    "- %s" % summary
+                    for summary in self._check_lifecycle.houdini_capability_summaries
+                )
+                if self._check_lifecycle.houdini_capability_summaries
+                else ""
+            )
+            + (
+                "\nSemantic repair repeated the same validation errors."
+                if self._check_lifecycle.semantic_repair_repeated
+                else ""
             )
             + self._staged_generation_diagnostics()
         )

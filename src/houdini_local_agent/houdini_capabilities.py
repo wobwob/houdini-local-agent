@@ -10,12 +10,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+import re
 from typing import Any
 
 
 MAX_DISCOVERED_NODE_TYPES = 8
 MAX_PARAMETER_TUPLES_PER_TYPE = 256
 MAX_COMPONENTS_PER_TUPLE = 16
+MAX_OPERATOR_CANDIDATES = 5
 
 
 # These are the generic component suffixes defined by hou.parmNamingScheme.
@@ -56,6 +59,20 @@ class InstalledParameterTuple:
 
 
 @dataclass(frozen=True)
+class InstalledSopOperatorCandidate:
+    """One likely installed SOP replacement for a missing requested type."""
+
+    actual_type_name: str
+    type_label: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "actual_type_name": self.actual_type_name,
+            **({"type_label": self.type_label} if self.type_label is not None else {}),
+        }
+
+
+@dataclass(frozen=True)
 class InstalledSopType:
     """Plain JSON-compatible metadata for one exact SOP type lookup."""
 
@@ -65,6 +82,7 @@ class InstalledSopType:
     category: str = "Sop"
     type_label: str | None = None
     parameter_tuples: tuple[InstalledParameterTuple, ...] = ()
+    operator_candidates: tuple[InstalledSopOperatorCandidate, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +92,7 @@ class InstalledSopType:
             "category": self.category,
             **({"type_label": self.type_label} if self.type_label is not None else {}),
             "parameter_tuples": [item.to_dict() for item in self.parameter_tuples],
+            "operator_candidates": [item.to_dict() for item in self.operator_candidates],
         }
 
 
@@ -102,6 +121,7 @@ class InstalledSopCapabilityDiscovery:
                 requested_type_name=requested,
                 actual_type_name=None,
                 exists=False,
+                operator_candidates=_find_operator_candidates(node_types, requested),
             )
         else:
             templates = node_type.parmTemplateGroup().entriesWithoutFolders()
@@ -178,7 +198,10 @@ def affected_planned_sop_type_names(
 def capability_summary(capability: InstalledSopType) -> str:
     """Return a concise UI diagnostic rather than dumping discovered metadata."""
     if not capability.exists:
-        return "%s — type not installed" % capability.requested_type_name
+        return "%s — type not found; %d installed candidates supplied" % (
+            capability.requested_type_name,
+            len(capability.operator_candidates),
+        )
     return "%s — %d parameter tuples inspected" % (
         capability.actual_type_name or capability.requested_type_name,
         len(capability.parameter_tuples),
@@ -230,6 +253,54 @@ def _optional_text(value: Any, method_name: str) -> str | None:
         return None
     result = method()
     return str(result) if result is not None else None
+
+
+def _find_operator_candidates(
+    node_types: Mapping[str, Any], requested_type_name: str
+) -> tuple[InstalledSopOperatorCandidate, ...]:
+    """Find a few installed SOP names/labels similar to a missing name.
+
+    The scoring is deliberately generic: it never encodes an operator alias or
+    substitutes a type.  The model still chooses among only the actual
+    installed NodeType facts carried in the repair request.
+    """
+    requested = _normalize_operator_text(requested_type_name)
+    if not requested:
+        return ()
+    scored: list[tuple[int, float, str, InstalledSopOperatorCandidate]] = []
+    for raw_name, node_type in node_types.items():
+        actual_name = str(_optional_text(node_type, "name") or raw_name)
+        label = _optional_text(node_type, "description")
+        normalized_name = _normalize_operator_text(actual_name)
+        normalized_label = _normalize_operator_text(label or "")
+        name_ratio = SequenceMatcher(None, requested, normalized_name).ratio()
+        label_ratio = SequenceMatcher(None, requested, normalized_label).ratio()
+        ratio = max(name_ratio, label_ratio)
+        exact = requested in {normalized_name, normalized_label}
+        contains = (
+            requested in normalized_name
+            or requested in normalized_label
+            or normalized_name in requested
+            or normalized_label in requested
+        )
+        prefix = normalized_name.startswith(requested) or normalized_label.startswith(requested)
+        if not (exact or contains or prefix or ratio >= 0.58):
+            continue
+        rank = 0 if exact else 1 if prefix else 2 if contains else 3
+        scored.append(
+            (
+                rank,
+                -ratio,
+                actual_name.casefold(),
+                InstalledSopOperatorCandidate(actual_name, label),
+            )
+        )
+    scored.sort(key=lambda item: item[:3])
+    return tuple(item[3] for item in scored[:MAX_OPERATOR_CANDIDATES])
+
+
+def _normalize_operator_text(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.casefold())
 
 
 def _operation_mapping(operation: Any) -> Mapping[str, Any] | None:

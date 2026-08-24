@@ -42,6 +42,22 @@ class PresentationTests(unittest.TestCase):
         self.assertIn("unknown or forward ref", display.status_text)
         self.assertTrue(display.has_semantic_errors)
 
+    def test_formats_one_successful_direct_bridge_repair_output_retry(self):
+        display = build_generation_display(
+            {
+                "result": {"message": "Repaired the affected parameters.", "patch": []},
+                "semantic_errors": [],
+                "bridge_repair_output_retry": {
+                    "normal_output_token_limit": 4200,
+                    "expanded_output_token_limit": 7200,
+                },
+            }
+        )
+
+        self.assertEqual(display.bridge_repair_output_retry, (4200, 7200))
+        self.assertIn("Bridge Repair output truncated at 4200", display.status_text)
+        self.assertIn("Retried once with 7200", display.status_text)
+
     def test_health_and_unavailable_messages_are_user_facing(self):
         self.assertEqual(
             format_health_status({"status": "ok", "model": "qwen3.5:9b"}),

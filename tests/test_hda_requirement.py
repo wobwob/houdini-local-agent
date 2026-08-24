@@ -266,8 +266,19 @@ class HdaTransportTests(unittest.TestCase):
                 patch=[],
                 feedback=feedback,
             )
-            with patch("houdini_local_agent.service.generate_patch", return_value=hda_patch_result()) as mocked:
+            with patch(
+                "houdini_local_agent.service.generate_patch",
+                return_value=hda_patch_result(),
+            ) as generated_patch, patch(
+                "houdini_local_agent.service.generate_structured_response",
+                return_value=hda_patch_result(),
+            ) as generated_structured_response:
                 repair(request)
+            mocked = (
+                generated_structured_response
+                if feedback["source"] == "bridge_check"
+                else generated_patch
+            )
             prompt = mocked.call_args.kwargs["user_prompt"]
             self.assertIn('"create_hda": true', prompt)
             self.assertIn('"default_file_extension": "hdanc"', prompt)

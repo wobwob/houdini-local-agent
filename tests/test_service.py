@@ -4,8 +4,15 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from houdini_local_agent.models import AgentResponse, IntentReviewResponse
+from houdini_local_agent.ollama import (
+    DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT,
+    DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT,
+    OllamaOutputTruncatedError,
+    OllamaTimeoutError,
+)
 from houdini_local_agent.prompts import (
     INTENT_REPAIR_SYSTEM_PROMPT,
+    MODELING_REQUIREMENTS_PROMPT,
     REVIEW_SYSTEM_PROMPT,
     REPAIR_SYSTEM_PROMPT,
     SEMANTIC_REPAIR_SYSTEM_PROMPT,
@@ -22,6 +29,27 @@ from houdini_local_agent.service import (
 
 
 class RepairServiceTests(unittest.TestCase):
+    def test_semantic_repair_prompt_requires_creation_before_use_and_real_box_refs(self):
+        self.assertIn("Reorder\n  operations rather than repeating a forward ref", SEMANTIC_REPAIR_SYSTEM_PROMPT)
+        self.assertIn("Do not reuse a node ref as the box", SEMANTIC_REPAIR_SYSTEM_PROMPT)
+
+    def test_controller_requirement_prompt_uses_node_parameter_interface_and_expressions(self):
+        self.assertIn("install_node_parameter_interface", MODELING_REQUIREMENTS_PROMPT)
+        self.assertIn("set_expression", MODELING_REQUIREMENTS_PROMPT)
+
+    def test_direct_bridge_repair_prompt_is_compact_and_preserves_unrelated_work(self):
+        self.assertIn("Preserve every operation unrelated", REPAIR_SYSTEM_PROMPT)
+        self.assertIn("Change\n  only what is necessary", REPAIR_SYSTEM_PROMPT)
+        self.assertIn("no explanation, repair narrative, or extra prose", REPAIR_SYSTEM_PROMPT)
+
+    def test_new_network_layout_guidance_uses_dedicated_position_operations(self):
+        self.assertIn("set_node_position", SYSTEM_PROMPT)
+        self.assertIn("vertical", SYSTEM_PROMPT)
+        self.assertIn("side of the geometry chain", SYSTEM_PROMPT)
+        self.assertIn("position all included nodes first", MODELING_REQUIREMENTS_PROMPT)
+        self.assertIn("new multi-node procedural network", REVIEW_SYSTEM_PROMPT)
+        self.assertIn("Do not move unrelated existing nodes", INTENT_REPAIR_SYSTEM_PROMPT)
+
     def test_repair_sends_exact_context_request_patch_and_check_error_to_qwen(self):
         patch_to_repair = [
             {
@@ -64,18 +92,187 @@ class RepairServiceTests(unittest.TestCase):
             check_error=check_error,
         )
 
-        with patch("houdini_local_agent.service.generate_patch", return_value=repaired_result) as generate_patch:
+        with patch(
+            "houdini_local_agent.service.generate_structured_response",
+            return_value=repaired_result,
+        ) as generate_structured_response:
             response = repair(request)
 
         self.assertEqual(response.semantic_errors, [])
         self.assertEqual(response.result.patch[1].node.ref, "scale_body")
-        arguments = generate_patch.call_args.kwargs
+        self.assertEqual(generate_structured_response.call_count, 1)
+        self.assertIsNone(response.bridge_repair_output_retry)
+        arguments = generate_structured_response.call_args.kwargs
         self.assertEqual(arguments["system_prompt"], REPAIR_SYSTEM_PROMPT)
+        self.assertFalse(arguments["think"])
+        self.assertEqual(
+            arguments["output_token_limit"], DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT
+        )
         self.assertIn("BODY [Sop/box]", arguments["user_prompt"])
         self.assertIn("Insert SCALE_BODY.", arguments["user_prompt"])
         self.assertIn('"path": "SCALE_BODY"', arguments["user_prompt"])
         self.assertIn(check_error, arguments["user_prompt"])
         self.assertEqual(request.feedback.source, "bridge_check")
+
+    def test_direct_bridge_repair_receives_only_trusted_affected_type_metadata(self):
+        patch_to_repair = [
+            {
+                "action": "create_node",
+                "id": "body",
+                "node_type_name": "box",
+            },
+            {
+                "action": "set_parameter",
+                "node": {"ref": "body"},
+                "parameter": "guessed_width",
+                "value": 2.0,
+            },
+        ]
+        repaired_result = AgentResponse.model_validate(
+            {
+                "message": "Use an installed Box parameter component.",
+                "patch": patch_to_repair,
+            }
+        )
+        request = RepairRequest(
+            context="Empty SOP network",
+            request="Create a Box.",
+            patch=patch_to_repair,
+            feedback={
+                "source": "bridge_check",
+                "check_error": "Operation 1: unknown parameter guessed_width",
+            },
+            houdini_capabilities={
+                "node_types": [
+                    {
+                        "requested_type_name": "box",
+                        "actual_type_name": "box",
+                        "exists": True,
+                        "category": "Sop",
+                        "parameter_tuples": [
+                            {
+                                "tuple_name": "size",
+                                "label": "Size",
+                                "component_names": ["sizex", "sizey", "sizez"],
+                                "parameter_type": "Float",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+        with patch(
+            "houdini_local_agent.service.generate_structured_response",
+            return_value=repaired_result,
+        ) as mocked:
+            repair(request)
+
+        prompt = mocked.call_args.kwargs["user_prompt"]
+        self.assertIn("TRUSTED INSTALLED HOUDINI GROUNDING", prompt)
+        self.assertIn('"requested_type_name": "box"', prompt)
+        self.assertIn('"sizex"', prompt)
+        self.assertNotIn("GenerationPlan", prompt)
+
+    def test_direct_bridge_repair_still_runs_without_capability_grounding(self):
+        repaired_result = AgentResponse.model_validate(
+            {"message": "Keep the patch valid.", "patch": []}
+        )
+        request = RepairRequest(
+            context="Empty SOP network",
+            request="Do a small edit.",
+            patch=[],
+            feedback={"source": "bridge_check", "check_error": "No metadata available."},
+        )
+
+        with patch(
+            "houdini_local_agent.service.generate_structured_response",
+            return_value=repaired_result,
+        ) as mocked:
+            response = repair(request)
+
+        self.assertEqual(response.result, repaired_result)
+        self.assertIn("No affected SOP metadata was available", mocked.call_args.kwargs["user_prompt"])
+
+    def test_direct_bridge_repair_retries_once_with_expanded_budget_after_length_stop(self):
+        repaired_result = AgentResponse.model_validate(
+            {"message": "Corrected only the reported parameter names.", "patch": []}
+        )
+        request = RepairRequest(
+            context="Empty SOP network",
+            request="Repair the box.",
+            patch=[],
+            check_error="Operation 1: parameter does not exist.",
+        )
+        with patch(
+            "houdini_local_agent.service.generate_structured_response",
+            side_effect=[OllamaOutputTruncatedError("truncated"), repaired_result],
+        ) as mocked:
+            response = repair(request)
+
+        self.assertEqual(response.result, repaired_result)
+        self.assertIsNotNone(response.bridge_repair_output_retry)
+        self.assertEqual(mocked.call_count, 2)
+        self.assertEqual(
+            mocked.call_args_list[0].kwargs["output_token_limit"],
+            DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT,
+        )
+        self.assertEqual(
+            mocked.call_args_list[1].kwargs["output_token_limit"],
+            DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT,
+        )
+        self.assertFalse(mocked.call_args_list[0].kwargs["think"])
+        self.assertFalse(mocked.call_args_list[1].kwargs["think"])
+
+    def test_second_direct_bridge_repair_length_stop_fails_after_one_retry(self):
+        from fastapi import HTTPException
+
+        request = RepairRequest(
+            context="Empty SOP network",
+            request="Repair the box.",
+            patch=[],
+            check_error="Operation 1: parameter does not exist.",
+        )
+        with patch(
+            "houdini_local_agent.service.generate_structured_response",
+            side_effect=[OllamaOutputTruncatedError("first"), OllamaOutputTruncatedError("second")],
+        ) as mocked:
+            with self.assertRaises(HTTPException) as raised:
+                repair(request)
+
+        self.assertEqual(mocked.call_count, 2)
+        self.assertEqual(raised.exception.detail["error"], "ollama_output_truncated")
+        self.assertIn(
+            "Bridge Repair output truncated at %d. Retrying once with %d."
+            % (
+                DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT,
+                DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT,
+            ),
+            raised.exception.detail["message"],
+        )
+        self.assertIn(
+            "truncated again at %d" % DIRECT_BRIDGE_REPAIR_RETRY_OUTPUT_TOKEN_LIMIT,
+            raised.exception.detail["message"],
+        )
+
+    def test_non_truncation_bridge_repair_error_does_not_retry(self):
+        from fastapi import HTTPException
+
+        request = RepairRequest(
+            context="Empty SOP network",
+            request="Repair the box.",
+            patch=[],
+            check_error="Operation 1: parameter does not exist.",
+        )
+        with patch(
+            "houdini_local_agent.service.generate_structured_response",
+            side_effect=OllamaTimeoutError("timed out"),
+        ) as mocked:
+            with self.assertRaises(HTTPException) as raised:
+                repair(request)
+
+        self.assertEqual(mocked.call_count, 1)
+        self.assertEqual(raised.exception.detail["error"], "ollama_timeout")
 
     def test_semantic_repair_sends_frozen_proposal_and_all_local_errors_to_qwen(self):
         patch_to_repair = [
