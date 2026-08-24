@@ -58,10 +58,22 @@ class RepairServiceTests(unittest.TestCase):
     def test_new_network_layout_guidance_uses_dedicated_position_operations(self):
         self.assertIn("set_node_position", SYSTEM_PROMPT)
         self.assertIn("vertical", SYSTEM_PROMPT)
+        self.assertIn("decreasing Y", SYSTEM_PROMPT)
         self.assertIn("side of the geometry chain", SYSTEM_PROMPT)
-        self.assertIn("position all included nodes first", MODELING_REQUIREMENTS_PROMPT)
+        self.assertIn("nodes first, then add them", MODELING_REQUIREMENTS_PROMPT)
         self.assertIn("new multi-node procedural network", REVIEW_SYSTEM_PROMPT)
         self.assertIn("Do not move unrelated existing nodes", INTENT_REPAIR_SYSTEM_PROMPT)
+
+    def test_new_network_naming_guidance_covers_nodes_outputs_and_network_boxes(self):
+        self.assertIn("every create_node MUST include", SYSTEM_PROMPT)
+        self.assertIn("box1,\nnull1, or merge3", SYSTEM_PROMPT)
+        self.assertIn("OUT_<MODULE>", SYSTEM_PROMPT)
+        self.assertIn("BOX_GEOMETRY", SYSTEM_PROMPT)
+        self.assertIn("[A-Za-z0-9_.-]+", SYSTEM_PROMPT)
+        self.assertIn('comment="Geometry"', SYSTEM_PROMPT)
+        self.assertIn("optional internal name", MODELING_REQUIREMENTS_PROMPT)
+        self.assertIn("auto-generated box1/null1/merge3-style name", REVIEW_SYSTEM_PROMPT)
+        self.assertIn("optional naming style\na blocker for a tiny modification", REVIEW_SYSTEM_PROMPT)
 
     def test_repair_sends_exact_context_request_patch_and_check_error_to_qwen(self):
         patch_to_repair = [

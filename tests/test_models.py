@@ -283,14 +283,24 @@ class ModelValidationTests(unittest.TestCase):
             {
                 "message": "Create a simple chain.",
                 "patch": [
-                    {"action": "create_node", "id": "body", "node_type_name": "box"},
+                    {
+                        "action": "create_node",
+                        "id": "body",
+                        "name": "BODY",
+                        "node_type_name": "box",
+                    },
                     {
                         "action": "connect_nodes",
                         "source": {"ref": "body"},
                         "target": {"ref": "move_body"},
                         "replace_existing": False,
                     },
-                    {"action": "create_node", "id": "move_body", "node_type_name": "xform"},
+                    {
+                        "action": "create_node",
+                        "id": "move_body",
+                        "name": "MOVE_BODY",
+                        "node_type_name": "xform",
+                    },
                 ],
             }
         )
@@ -298,8 +308,18 @@ class ModelValidationTests(unittest.TestCase):
             {
                 "message": "Create a simple chain.",
                 "patch": [
-                    {"action": "create_node", "id": "body", "node_type_name": "box"},
-                    {"action": "create_node", "id": "move_body", "node_type_name": "xform"},
+                    {
+                        "action": "create_node",
+                        "id": "body",
+                        "name": "BODY",
+                        "node_type_name": "box",
+                    },
+                    {
+                        "action": "create_node",
+                        "id": "move_body",
+                        "name": "MOVE_BODY",
+                        "node_type_name": "xform",
+                    },
                     {
                         "action": "connect_nodes",
                         "source": {"ref": "body"},
@@ -314,6 +334,80 @@ class ModelValidationTests(unittest.TestCase):
             validate_local_semantics(invalid),
             ["Operation 1: unknown or forward ref 'move_body'"],
         )
+        self.assertEqual(validate_local_semantics(valid), [])
+
+    def test_new_procedural_network_requires_meaningful_explicit_node_and_box_names(self):
+        invalid = AgentResponse.model_validate(
+            {
+                "message": "Build a controlled box network.",
+                "patch": [
+                    {
+                        "action": "create_node",
+                        "id": "controller",
+                        "name": "Controller",
+                        "node_type_name": "null",
+                    },
+                    {
+                        "action": "create_node",
+                        "id": "box",
+                        "name": "box1",
+                        "node_type_name": "box",
+                    },
+                    {"action": "create_node", "id": "out", "node_type_name": "null"},
+                    {
+                        "action": "connect_nodes",
+                        "source": {"ref": "box"},
+                        "target": {"ref": "out"},
+                        "replace_existing": False,
+                    },
+                    {"action": "create_network_box", "id": "geometry_box"},
+                ],
+            }
+        )
+
+        errors = "\n".join(validate_local_semantics(invalid))
+
+        self.assertIn("name 'box1' resembles a Houdini auto-generated name", errors)
+        self.assertIn("create_node 'out' must provide an explicit meaningful name", errors)
+
+        valid = AgentResponse.model_validate(
+            {
+                "message": "Build a controlled box network.",
+                "patch": [
+                    {
+                        "action": "create_node",
+                        "id": "controller",
+                        "name": "CONTROLS",
+                        "node_type_name": "null",
+                    },
+                    {
+                        "action": "create_node",
+                        "id": "body",
+                        "name": "BODY",
+                        "node_type_name": "box",
+                    },
+                    {
+                        "action": "create_node",
+                        "id": "out_body",
+                        "name": "OUT_BODY",
+                        "node_type_name": "null",
+                    },
+                    {
+                        "action": "connect_nodes",
+                        "source": {"ref": "body"},
+                        "target": {"ref": "out_body"},
+                        "replace_existing": False,
+                    },
+                    {
+                        "action": "create_network_box",
+                        "id": "geometry_box",
+                        "name": "BOX_GEOMETRY",
+                        "color": [0.0, 0.0, 0.0],
+                    },
+                ],
+            }
+        )
+
         self.assertEqual(validate_local_semantics(valid), [])
 
     def test_network_editor_positions_match_classic_bridge_two_coordinate_contract(self):
@@ -571,6 +665,48 @@ class ModelValidationTests(unittest.TestCase):
         )
 
         self.assertEqual(validate_local_semantics(result), [])
+
+    def test_network_box_name_matches_the_classic_bridge_contract(self):
+        for invalid_name in ("", "   ", "Box Network", "BOX/GEOMETRY", "BOX@GEOMETRY"):
+            with self.assertRaises(ValidationError):
+                AgentResponse.model_validate(
+                    {
+                        "message": "Create a Network Box.",
+                        "patch": [
+                            {
+                                "action": "create_network_box",
+                                "id": "geometry_box",
+                                "name": invalid_name,
+                            }
+                        ],
+                    }
+                )
+
+        for valid_name in ("BOX_GEOMETRY", "Box_Network", "BOX.network-2"):
+            result = AgentResponse.model_validate(
+                {
+                    "message": "Create a Network Box.",
+                    "patch": [
+                        {
+                            "action": "create_network_box",
+                            "id": "geometry_box",
+                            "name": valid_name,
+                            "comment": "Geometry",
+                        }
+                    ],
+                }
+            )
+            self.assertEqual(result.patch[0].name, valid_name)
+            self.assertEqual(result.patch[0].comment, "Geometry")
+
+        unnamed = AgentResponse.model_validate(
+            {
+                "message": "Create a Network Box.",
+                "patch": [{"action": "create_network_box", "id": "geometry_box"}],
+            }
+        )
+
+        self.assertIsNone(unnamed.patch[0].name)
 
     def test_optional_bridge_fields_reject_null_and_serialize_by_omission(self):
         with self.assertRaises(ValidationError):

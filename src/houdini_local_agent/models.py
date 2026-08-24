@@ -115,7 +115,10 @@ class CreateNode(StrictModel):
 
     name: Optional[str] = Field(
         default=None,
-        description="Requested Houdini node instance name."
+        description=(
+            "Requested Houdini node instance name. For a newly generated procedural "
+            "network, provide a meaningful role-based name distinct from id."
+        )
     )
 
     position: Optional[list[float]] = Field(
@@ -470,11 +473,15 @@ class CreateNetworkBox(StrictModel):
     )
     name: Optional[str] = Field(
         default=None,
-        description="Meaningful Network Box name for the logical module.",
+        description=(
+            "Optional internal Classic Bridge Network Box name, distinct from id. When "
+            "supplied, it must match [A-Za-z0-9_.-]+. Generated boxes prefer meaningful "
+            "role-based names such as BOX_GEOMETRY."
+        ),
     )
     comment: Optional[str] = Field(
         default=None,
-        description="Optional concise architectural note for the Network Box.",
+        description="Optional visible Network Box title or concise architectural note.",
     )
     color: list[float] = Field(
         default=None,
@@ -489,6 +496,16 @@ class CreateNetworkBox(StrictModel):
         default=None,
         description="Network container in which to create the box; omit for the current SOP network.",
     )
+
+    @field_validator("name")
+    @classmethod
+    def validate_bridge_network_box_name(cls, name: str | None) -> str | None:
+        """Mirror Classic Bridge validate_network_box_name exactly."""
+        if name is None:
+            return None
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", name) is None:
+            raise ValueError("network box name must match [A-Za-z0-9_.-]+.")
+        return name
 
     @field_validator("color", mode="before")
     @classmethod
@@ -698,6 +715,7 @@ class IntentReviewResponse(StrictModel):
         return self
 
 OBJECT_CATEGORY_CONTAINER_TYPES = frozenset({"geo"})
+_HOUDINI_AUTO_GENERATED_NODE_NAME = re.compile(r"(?:box|null|merge)\d+", re.IGNORECASE)
 _SIMPLE_RELATIVE_CHANNEL_REFERENCE = re.compile(
     r'''(?<![\w$])\$?(?:ch|chf|chi)\s*\(\s*(?P<quote>["'])\.\./(?P<node>[^/"']+)/(?P<parameter>[^/"']+)(?P=quote)\s*\)'''
 )
@@ -798,6 +816,39 @@ def validate_local_semantics(
     def has_meaningful_name(node: CreateNode) -> bool:
         return isinstance(node.name, str) and bool(node.name.strip())
 
+    def has_auto_generated_houdini_name(node: CreateNode) -> bool:
+        return bool(
+            isinstance(node.name, str)
+            and _HOUDINI_AUTO_GENERATED_NODE_NAME.fullmatch(node.name.strip())
+        )
+
+    created_node_ids = set(planned_nodes_by_id)
+    is_new_procedural_network = (
+        len(planned_nodes_by_id) >= 2
+        and any(
+            isinstance(operation, ConnectNodes)
+            and isinstance(operation.source, CreatedNode)
+            and isinstance(operation.target, CreatedNode)
+            and operation.source.ref in created_node_ids
+            and operation.target.ref in created_node_ids
+            for operation in result.patch
+        )
+    )
+    if is_new_procedural_network:
+        for index, operation in enumerate(result.patch):
+            if isinstance(operation, CreateNode):
+                if not has_meaningful_name(operation):
+                    errors.append(
+                        "Operation %d: new procedural-network create_node %r must provide "
+                        "an explicit meaningful name; PATCH id is symbolic only."
+                        % (index, operation.id)
+                    )
+                elif has_auto_generated_houdini_name(operation):
+                    errors.append(
+                        "Operation %d: new procedural-network create_node name %r resembles "
+                        "a Houdini auto-generated name; use a meaningful role-based name."
+                        % (index, operation.name)
+                    )
     def planned_node_for_channel_target(
         target_name: str,
     ) -> tuple[CreateNode | None, str | None]:
