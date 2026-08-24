@@ -8,6 +8,8 @@ from html import escape
 import json
 from typing import Any, Literal
 
+from .staged_generation import GenerationStage
+
 
 LOCAL_AGENT_URL = "http://127.0.0.1:8765"
 ServiceIndicatorState = Literal["unknown", "ready", "busy", "unavailable"]
@@ -53,6 +55,31 @@ class ExecutionDisplay:
 
     status_text: str
     passed: bool
+
+
+@dataclass(frozen=True)
+class StageGenerationDisplay:
+    """One structured stage fragment plus cumulative semantic-validation facts."""
+
+    stage_id: str
+    message: str
+    operations: list[Any]
+    semantic_errors: list[str]
+
+
+@dataclass(frozen=True)
+class StageSplitDisplay:
+    """Validated child-stage metadata ready to replace a truncated queue entry."""
+
+    parent_stage_id: str
+    stages: list[GenerationStage]
+
+
+@dataclass(frozen=True)
+class FollowupDisplay:
+    """Small user-controlled post-execution request suggestions."""
+
+    suggestions: list[tuple[str, str]]
 
 
 def format_service_indicator(state: ServiceIndicatorState, message: str) -> str:
@@ -119,6 +146,82 @@ def build_generation_display(payload: object) -> GenerationDisplay:
         has_semantic_errors=bool(semantic_errors),
         semantic_errors=list(semantic_errors),
     )
+
+
+def build_stage_generation_display(payload: object) -> StageGenerationDisplay:
+    """Validate one ``/generate-stage`` or ``/repair-stage`` response."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Stage response must be a JSON object.")
+    result = payload.get("result")
+    semantic_errors = payload.get("semantic_errors")
+    if not isinstance(result, Mapping):
+        raise ValueError("Stage response is missing its result object.")
+    stage_id = result.get("stage_id")
+    message = result.get("message")
+    operations = result.get("operations")
+    if not isinstance(stage_id, str) or not stage_id:
+        raise ValueError("Stage response result is missing its stage_id.")
+    if not isinstance(message, str) or not isinstance(operations, list):
+        raise ValueError("Stage response result is incomplete.")
+    if not isinstance(semantic_errors, list) or not all(
+        isinstance(error, str) for error in semantic_errors
+    ):
+        raise ValueError("Stage response semantic_errors must be a list of strings.")
+    return StageGenerationDisplay(
+        stage_id=stage_id,
+        message=message,
+        operations=list(operations),
+        semantic_errors=list(semantic_errors),
+    )
+
+
+def build_stage_split_display(payload: object) -> StageSplitDisplay:
+    """Validate the small ``/split-stage`` response without service imports."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Stage split response must be a JSON object.")
+    parent_stage_id = payload.get("parent_stage_id")
+    stages_payload = payload.get("stages")
+    if not isinstance(parent_stage_id, str) or not parent_stage_id:
+        raise ValueError("Stage split response is missing its parent stage id.")
+    if not isinstance(stages_payload, list) or len(stages_payload) < 2:
+        raise ValueError("Stage split response must contain at least two child stages.")
+    stages: list[GenerationStage] = []
+    seen_ids: set[str] = set()
+    for item in stages_payload:
+        if not isinstance(item, Mapping):
+            raise ValueError("Stage split children must be objects.")
+        stage_id = item.get("id")
+        title = item.get("title")
+        goal = item.get("goal")
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (stage_id, title, goal)
+        ):
+            raise ValueError("Stage split children require non-empty id, title, and goal.")
+        if stage_id == parent_stage_id or stage_id in seen_ids:
+            raise ValueError("Stage split child ids must be unique and new.")
+        seen_ids.add(stage_id)
+        stages.append(GenerationStage(id=stage_id, title=title, goal=goal))
+    return StageSplitDisplay(parent_stage_id=parent_stage_id, stages=stages)
+
+
+def build_followup_display(payload: object) -> FollowupDisplay:
+    """Validate the deliberately small ``/followups`` response."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Follow-up response must be a JSON object.")
+    suggestions = payload.get("suggestions")
+    if not isinstance(suggestions, list) or len(suggestions) > 3:
+        raise ValueError("Follow-up suggestions must contain 0 to 3 items.")
+    parsed: list[tuple[str, str]] = []
+    for item in suggestions:
+        if not isinstance(item, Mapping):
+            raise ValueError("Follow-up suggestions must be objects.")
+        title = item.get("title")
+        prompt = item.get("prompt")
+        if not isinstance(title, str) or not title or not isinstance(prompt, str) or not prompt:
+            raise ValueError("Follow-up suggestions require title and prompt.")
+        parsed.append((title, prompt))
+    return FollowupDisplay(suggestions=parsed)
 
 
 def build_houdini_check_display(result: object) -> HoudiniCheckDisplay:

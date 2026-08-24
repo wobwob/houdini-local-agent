@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 from .bridge_check import GeneratedPatchContext
+from .requirements import HdaEnvironment, RequirementSelection
 
 
 MAX_MANUAL_REPAIR_ATTEMPTS = 3
+MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS = 2
 MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS = 2
 MAX_AUTO_INTENT_REPAIR_ATTEMPTS = 2
 MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION = 6
 REPAIR_LIMIT_MESSAGE = "Repair attempt limit reached. Generate a fresh proposal or adjust the request."
-RepairSource = Literal["bridge_check", "intent_review"]
+RepairSource = Literal["local_semantic_validation", "bridge_check", "intent_review"]
 ProposalStatus = Literal["idle", "preparing", "ready", "needs_attention", "executed", "execution_failed"]
 
 
@@ -29,21 +31,26 @@ class RepairFeedback:
 class CheckLifecycle:
     """Tracks one bounded automatic proposal-preparation lineage and manual fallbacks.
 
-    A generation may make at most two automatic Intent Repairs.  Each current
-    PATCH revision may make at most two automatic Bridge Repairs.  The total
-    automatic repairs across the generation is capped at six as a final
-    runaway-loop guard.
+    A generation may make at most two automatic local-semantic and Intent
+    Repairs. Each current PATCH revision may make at most two automatic Bridge
+    Repairs. The total automatic repairs across the generation is capped at
+    six as a final runaway-loop guard.
     """
 
     patch: list[Any] | None = None
     generated_context: GeneratedPatchContext | None = None
     original_context: str | None = None
+    original_context_mode: str | None = None
     original_request: str | None = None
+    original_requirements: RequirementSelection | None = None
+    original_hda_environment: HdaEnvironment | None = None
     latest_check_error: str | None = None
     repair_feedback: RepairFeedback | None = None
     local_semantic_errors: list[str] = field(default_factory=list)
     repair_attempts: int = 0
+    auto_semantic_repair_attempts: int = 0
     auto_bridge_repair_attempts: int = 0
+    auto_stage_bridge_repairs: int = 0
     auto_intent_repair_attempts: int = 0
     auto_repair_operations: int = 0
     auto_validation_active: bool = False
@@ -78,10 +85,16 @@ class CheckLifecycle:
     @property
     def can_repair(self) -> bool:
         return (
-            self.can_check
+            self.patch is not None
+            and self.generated_context is not None
+            and not self.execution_attempted
             and self.original_context is not None
             and self.original_request is not None
             and self.repair_feedback is not None
+            and (
+                self.can_check
+                or self.repair_feedback.source == "local_semantic_validation"
+            )
             and self.repair_attempts < MAX_MANUAL_REPAIR_ATTEMPTS
             and not self.repair_in_progress
         )
@@ -132,6 +145,8 @@ class CheckLifecycle:
         if self.proposal_status == "needs_attention":
             if self.proposal_status_detail.startswith("✗ Houdini context changed"):
                 return self.proposal_status_detail
+            if self.proposal_status_detail.startswith("Generation failed"):
+                return "✗ %s\nOpen Diagnostics for details." % self.proposal_status_detail
             return "✗ Proposal needs attention\n%s\nOpen Diagnostics for details." % (
                 self.proposal_status_detail,
             )
@@ -148,6 +163,33 @@ class CheckLifecycle:
             and self.repair_feedback is not None
             and self.repair_feedback.source == "bridge_check"
             and self.auto_bridge_repair_attempts < MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS
+            and self.auto_repair_operations < MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION
+            and not self.repair_in_progress
+        )
+
+    @property
+    def can_auto_stage_bridge_repair(self) -> bool:
+        """Stage-local Bridge repairs use their own per-fragment limit.
+
+        The global automatic repair guard remains authoritative here; the
+        ``StagedGenerationLifecycle`` owns the two-attempt limit for the
+        particular fragment being replaced.
+        """
+        return (
+            self.auto_validation_active
+            and self.repair_feedback is not None
+            and self.repair_feedback.source == "bridge_check"
+            and self.auto_repair_operations < MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION
+            and not self.repair_in_progress
+        )
+
+    @property
+    def can_auto_semantic_repair(self) -> bool:
+        return (
+            self.auto_validation_active
+            and self.repair_feedback is not None
+            and self.repair_feedback.source == "local_semantic_validation"
+            and self.auto_semantic_repair_attempts < MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS
             and self.auto_repair_operations < MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION
             and not self.repair_in_progress
         )
@@ -175,6 +217,11 @@ class CheckLifecycle:
                 "Automatic Bridge Repair limit reached (%d for this PATCH revision)."
                 % MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS
             )
+        if source == "local_semantic_validation":
+            return (
+                "Automatic Local Semantic Repair limit reached (%d for this generation)."
+                % MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS
+            )
         return (
             "Automatic Intent Repair limit reached (%d for this generation)."
             % MAX_AUTO_INTENT_REPAIR_ATTEMPTS
@@ -186,12 +233,17 @@ class CheckLifecycle:
         self.patch = None
         self.generated_context = None
         self.original_context = None
+        self.original_context_mode = None
         self.original_request = None
+        self.original_requirements = None
+        self.original_hda_environment = None
         self.latest_check_error = None
         self.repair_feedback = None
         self.local_semantic_errors = []
         self.repair_attempts = 0
+        self.auto_semantic_repair_attempts = 0
         self.auto_bridge_repair_attempts = 0
+        self.auto_stage_bridge_repairs = 0
         self.auto_intent_repair_attempts = 0
         self.auto_repair_operations = 0
         self.auto_validation_active = False
@@ -210,22 +262,36 @@ class CheckLifecycle:
         self.proposal_status_detail = "Generating PATCH…"
         self._reset_intent_review()
 
+    def record_generation_progress(self, detail: str) -> None:
+        """Render non-mutating plan/stage progress before a final PATCH exists."""
+        if self.execution_attempted:
+            raise RuntimeError("Cannot update generation progress after execution.")
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = detail
+
     def record_generated_patch(
         self,
         patch: list[Any],
         generated_context: GeneratedPatchContext,
         *,
         original_context: str,
+        original_context_mode: str | None = None,
         original_request: str,
+        original_requirements: Mapping[str, bool] | RequirementSelection | None = None,
+        original_hda_environment: Mapping[str, str] | HdaEnvironment | None = None,
         semantic_errors: list[str] | None = None,
     ) -> None:
         """Enable Check only after a structured response has been received."""
         self.patch = patch
         self.generated_context = generated_context
         self.original_context = original_context
+        self.original_context_mode = original_context_mode
         self.original_request = original_request
+        self.original_requirements = RequirementSelection.from_mapping(original_requirements)
+        self.original_hda_environment = HdaEnvironment.from_mapping(original_hda_environment)
+        if self.original_requirements.create_hda and self.original_hda_environment is None:
+            raise ValueError("Create HDA proposals require trusted Houdini extension metadata.")
         self.latest_check_error = None
-        self.repair_feedback = None
         self.local_semantic_errors = list(semantic_errors or [])
         self.houdini_check_text = "Not run"
         self.houdini_check_passed = False
@@ -235,12 +301,83 @@ class CheckLifecycle:
         self.execution_text = "Not run"
         self.execution_succeeded = None
         if self.local_semantic_errors:
-            self.proposal_status = "needs_attention"
-            self.proposal_status_detail = "Local semantic validation failed."
+            self.repair_feedback = RepairFeedback(
+                source="local_semantic_validation",
+                payload={"errors": list(self.local_semantic_errors)},
+            )
+            self.proposal_status = "preparing"
+            self.proposal_status_detail = "Repairing local proposal structure…"
         else:
+            self.repair_feedback = None
             self.proposal_status = "preparing"
             self.proposal_status_detail = "Preparing proposal…"
         self._reset_intent_review()
+
+    def start_auto_semantic_repair(self, *, origin: str) -> None:
+        """Enter bounded repair after local PATCH semantic validation failed."""
+        if (
+            self.patch is None
+            or self.generated_context is None
+            or not self.local_semantic_errors
+            or self.repair_feedback is None
+            or self.repair_feedback.source != "local_semantic_validation"
+        ):
+            raise RuntimeError("The current PATCH is not eligible for automatic semantic repair.")
+        self.auto_validation_active = True
+        if origin == "generated":
+            self.auto_semantic_repair_attempts = 0
+            self.auto_bridge_repair_attempts = 0
+            self.auto_stage_bridge_repairs = 0
+            self.auto_intent_repair_attempts = 0
+            self.auto_repair_operations = 0
+            self.last_auto_bridge_error = None
+            self.auto_validation_events = ["✓ Generated proposal"]
+        validation_number = self.auto_semantic_repair_attempts + 1
+        self.auto_validation_events.append(
+            "✗ Local semantic validation %d failed" % validation_number
+        )
+        self.auto_validation_events.extend(
+            "  - %s" % error for error in self.local_semantic_errors
+        )
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Repairing local proposal structure — %d/%d" % (
+            validation_number,
+            MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS,
+        )
+        self._render_auto_validation_text()
+
+    def begin_auto_semantic_repair(self) -> int:
+        """Start one bounded automatic repair from local semantic diagnostics."""
+        if not self.can_auto_semantic_repair:
+            raise RuntimeError("The current PATCH is not eligible for automatic Local Semantic Repair.")
+        self.auto_semantic_repair_attempts += 1
+        self.auto_repair_operations += 1
+        self.repair_in_progress = True
+        self.auto_validation_events.append(
+            "Running automatic Local Semantic Repair %d/%d…"
+            % (self.auto_semantic_repair_attempts, MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS)
+        )
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Repairing local proposal structure — %d/%d" % (
+            self.auto_semantic_repair_attempts,
+            MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS,
+        )
+        self._render_auto_validation_text()
+        return self.auto_semantic_repair_attempts
+
+    def record_auto_semantic_repair_success(self) -> None:
+        self.auto_validation_events.append(
+            "✓ Automatic Local Semantic Repair %d generated"
+            % self.auto_semantic_repair_attempts
+        )
+        self._render_auto_validation_text()
+
+    def record_auto_semantic_validation_passed(self) -> None:
+        validation_number = self.auto_semantic_repair_attempts + 1
+        self.auto_validation_events.append(
+            "✓ Local semantic validation %d passed" % validation_number
+        )
+        self._render_auto_validation_text()
 
     def start_auto_bridge_validation(self, *, origin: str) -> None:
         """Begin or resume bounded automatic Bridge validation for this PATCH."""
@@ -248,7 +385,9 @@ class CheckLifecycle:
             raise RuntimeError("The current PATCH is not eligible for automatic Houdini validation.")
         self.auto_validation_active = True
         if origin == "generated":
+            self.auto_semantic_repair_attempts = 0
             self.auto_bridge_repair_attempts = 0
+            self.auto_stage_bridge_repairs = 0
             self.auto_intent_repair_attempts = 0
             self.auto_repair_operations = 0
             self.last_auto_bridge_error = None
@@ -263,6 +402,8 @@ class CheckLifecycle:
             self.auto_validation_events.extend(
                 ["✓ Intent Repair %d generated" % self.auto_intent_repair_attempts]
             )
+        elif origin == "semantic_repair":
+            pass
         else:
             self.auto_validation_events.append("✓ Manual Repair generated")
         self.proposal_status = "preparing"
@@ -318,6 +459,42 @@ class CheckLifecycle:
             "✓ Automatic Bridge Repair %d generated"
             % self.auto_bridge_repair_attempts
         )
+        self._render_auto_validation_text()
+
+    def begin_auto_stage_bridge_repair(
+        self, *, stage_title: str, stage_attempt: int, stage_limit: int
+    ) -> int:
+        """Count one stage-local Bridge repair without invoking full PATCH repair."""
+        if not self.can_auto_stage_bridge_repair:
+            raise RuntimeError("The current PATCH is not eligible for automatic stage Bridge Repair.")
+        self.auto_stage_bridge_repairs += 1
+        self.auto_repair_operations += 1
+        self.repair_in_progress = True
+        self.auto_validation_events.append(
+            "Repairing %s — %d/%d" % (stage_title, stage_attempt, stage_limit)
+        )
+        self.proposal_status = "preparing"
+        self.proposal_status_detail = "Repairing %s — %d/%d" % (
+            stage_title,
+            stage_attempt,
+            stage_limit,
+        )
+        self._render_auto_validation_text()
+        return stage_attempt
+
+    def record_auto_stage_bridge_repair_success(self, stage_title: str) -> None:
+        self.auto_validation_events.append("✓ %s stage replacement generated" % stage_title)
+        self._render_auto_validation_text()
+
+    def record_stage_bridge_mapping(
+        self, *, stage_title: str, operation_indices: list[int]
+    ) -> None:
+        """Expose concise operational routing facts without model reasoning."""
+        if operation_indices:
+            operations = ", ".join("Operation %d" % (index + 1) for index in operation_indices)
+            self.auto_validation_events.append("%s mapped to stage: %s" % (operations, stage_title))
+        else:
+            self.auto_validation_events.append("Bridge failure mapped to stage: %s" % stage_title)
         self._render_auto_validation_text()
 
     def begin_auto_intent_repair(self) -> int:
@@ -450,19 +627,39 @@ class CheckLifecycle:
         semantic_errors: list[str] | None = None,
     ) -> None:
         """Replace the proposal exactly as returned by Qwen and reset Check."""
-        if self.generated_context is None or self.original_context is None or self.original_request is None:
+        if (
+            self.generated_context is None
+            or self.original_context is None
+            or self.original_request is None
+            or self.original_requirements is None
+            or (
+                self.original_requirements.create_hda
+                and self.original_hda_environment is None
+            )
+        ):
             raise RuntimeError("Cannot store a repaired PATCH without original proposal context.")
         self.patch = patch
         self.proposal_revision += 1
         self.latest_check_error = None
-        self.repair_feedback = None
         self.local_semantic_errors = list(semantic_errors or [])
+        self.repair_feedback = (
+            RepairFeedback(
+                source="local_semantic_validation",
+                payload={"errors": list(self.local_semantic_errors)},
+            )
+            if self.local_semantic_errors
+            else None
+        )
         self.repair_in_progress = False
         self.houdini_check_text = "Not run"
         self.houdini_check_passed = False
         self.checked_revision = None
         self.proposal_status = "preparing"
-        self.proposal_status_detail = "Preparing repaired PATCH…"
+        self.proposal_status_detail = (
+            "Repairing local proposal structure…"
+            if self.local_semantic_errors
+            else "Preparing repaired PATCH…"
+        )
         self._reset_intent_review()
 
     def finish_repair_request(self) -> None:
@@ -520,7 +717,10 @@ class CheckLifecycle:
         self.patch = None
         self.generated_context = None
         self.original_context = None
+        self.original_context_mode = None
         self.original_request = None
+        self.original_requirements = None
+        self.original_hda_environment = None
         self.latest_check_error = None
         self.repair_feedback = None
         self.local_semantic_errors = []
@@ -619,6 +819,11 @@ class CheckLifecycle:
                     self.houdini_check_text,
                     REPAIR_LIMIT_MESSAGE,
                 )
+            return
+        if self.repair_feedback.source == "local_semantic_validation":
+            if REPAIR_LIMIT_MESSAGE not in self.auto_validation_events:
+                self.auto_validation_events.append(REPAIR_LIMIT_MESSAGE)
+                self._render_auto_validation_text()
             return
         if REPAIR_LIMIT_MESSAGE not in self.intent_review_text:
             self.intent_review_text = "%s\n\n%s" % (

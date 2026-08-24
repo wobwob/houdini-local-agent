@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import re
 from typing import Any
 
 
@@ -36,6 +37,70 @@ class ManualExecutionResult:
 
     preflight_result: dict[str, Any]
     execution_result: dict[str, Any] | None
+
+
+@dataclass(frozen=True)
+class BridgeCheckDiagnostic:
+    """One preflight fact with a zero-based operation index when available."""
+
+    operation_index: int | None
+    action: str | None
+    message: str
+
+
+_ONE_BASED_OPERATION_PATTERN = re.compile(r"\bOperation\s+(\d+)\b")
+
+
+def extract_bridge_check_diagnostics(result: object) -> list[BridgeCheckDiagnostic]:
+    """Read Classic Bridge's structured error records before any text fallback.
+
+    ``execute_operations`` returns ``errors`` records with a zero-based
+    ``operation_index``.  The regex exists only for older/adapted results that
+    have no such structured index; its displayed numbering is one-based.
+    """
+    if not isinstance(result, Mapping):
+        return []
+    errors = result.get("errors")
+    if not isinstance(errors, list):
+        return []
+
+    structured: list[BridgeCheckDiagnostic] = []
+    for error in errors:
+        if not isinstance(error, Mapping):
+            continue
+        operation_index = error.get("operation_index")
+        if not isinstance(operation_index, int) or operation_index < 0:
+            continue
+        action = error.get("action")
+        message = error.get("message")
+        structured.append(
+            BridgeCheckDiagnostic(
+                operation_index=operation_index,
+                action=action if isinstance(action, str) else None,
+                message=str(message) if message is not None else "Unknown preflight error.",
+            )
+        )
+    if structured:
+        return structured
+
+    fallback: list[BridgeCheckDiagnostic] = []
+    for error in errors:
+        if isinstance(error, Mapping):
+            action = error.get("action")
+            message = error.get("message")
+            text = str(message) if message is not None else str(error)
+        else:
+            action = None
+            text = str(error)
+        match = _ONE_BASED_OPERATION_PATTERN.search(text)
+        fallback.append(
+            BridgeCheckDiagnostic(
+                operation_index=int(match.group(1)) - 1 if match is not None else None,
+                action=action if isinstance(action, str) else None,
+                message=text,
+            )
+        )
+    return fallback
 
 
 def capture_generated_patch_context(

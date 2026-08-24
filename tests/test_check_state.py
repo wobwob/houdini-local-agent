@@ -5,6 +5,7 @@ from houdini_local_agent.check_state import (
     MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS,
     MAX_AUTO_INTENT_REPAIR_ATTEMPTS,
     MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION,
+    MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS,
     MAX_MANUAL_REPAIR_ATTEMPTS,
     REPAIR_LIMIT_MESSAGE,
     CheckLifecycle,
@@ -377,6 +378,32 @@ class CheckLifecycleTests(unittest.TestCase):
         self.assertTrue(lifecycle.can_repair)
         self.assertIn("Automatic Bridge Repair limit reached", lifecycle.auto_validation_text)
 
+    def test_stage_bridge_repair_uses_global_guard_without_consuming_full_patch_budget(self):
+        lifecycle = CheckLifecycle()
+        lifecycle.record_generated_patch(
+            [{"action": "create_node", "id": "asset", "node_type_name": "subnet"}],
+            GeneratedPatchContext(network_path="/obj/geo1"),
+            original_context="Empty SOP",
+            original_request="Create an asset.",
+        )
+        lifecycle.start_auto_bridge_validation(origin="generated")
+        lifecycle.record_check_result("Operation 1 failed", passed=False)
+        lifecycle.record_auto_bridge_check_result("Operation 1 failed", passed=False)
+
+        self.assertTrue(lifecycle.can_auto_stage_bridge_repair)
+        self.assertEqual(
+            lifecycle.begin_auto_stage_bridge_repair(
+                stage_title="Geometry", stage_attempt=1, stage_limit=2
+            ),
+            1,
+        )
+        self.assertEqual(lifecycle.auto_stage_bridge_repairs, 1)
+        self.assertEqual(lifecycle.auto_bridge_repair_attempts, 0)
+        self.assertEqual(lifecycle.auto_repair_operations, 1)
+        lifecycle.finish_repair_request()
+        lifecycle.auto_repair_operations = MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION
+        self.assertFalse(lifecycle.can_auto_stage_bridge_repair)
+
     def test_auto_validation_stops_after_two_repairs_then_passes(self):
         lifecycle = CheckLifecycle()
         self._start_auto_validation(lifecycle)
@@ -407,6 +434,7 @@ class CheckLifecycleTests(unittest.TestCase):
 
         lifecycle.begin_generation()
 
+        self.assertEqual(lifecycle.auto_semantic_repair_attempts, 0)
         self.assertEqual(lifecycle.auto_bridge_repair_attempts, 0)
         self.assertFalse(lifecycle.auto_validation_active)
         self.assertEqual(lifecycle.auto_validation_text, "Waiting for generated PATCH.")
@@ -421,7 +449,7 @@ class CheckLifecycleTests(unittest.TestCase):
         self.assertFalse(lifecycle.can_check)
         self.assertIn("The Houdini context changed.", lifecycle.auto_validation_text)
 
-    def test_local_semantic_errors_block_auto_and_manual_bridge_check(self):
+    def test_local_semantic_errors_block_bridge_check_but_start_repair_lineage(self):
         lifecycle = CheckLifecycle()
         lifecycle.record_generated_patch(
             [],
@@ -432,27 +460,109 @@ class CheckLifecycleTests(unittest.TestCase):
         )
 
         self.assertFalse(lifecycle.can_check)
+        self.assertTrue(lifecycle.can_repair)
+        self.assertEqual(lifecycle.repair_source, "local_semantic_validation")
         with self.assertRaisesRegex(RuntimeError, "automatic Houdini validation"):
             lifecycle.start_auto_bridge_validation(origin="generated")
+        lifecycle.start_auto_semantic_repair(origin="generated")
+        self.assertTrue(lifecycle.can_auto_semantic_repair)
+        self.assertIn("Local semantic validation 1 failed", lifecycle.auto_validation_text)
 
-    def test_semantically_invalid_automatic_repair_stops_before_next_bridge_check(self):
+    def test_semantic_repair_revalidates_before_entering_bridge_check(self):
         lifecycle = CheckLifecycle()
-        self._start_auto_validation(lifecycle)
-        lifecycle.record_check_result("✗ PREFLIGHT FAILED", passed=False)
-        lifecycle.record_auto_bridge_check_result("✗ PREFLIGHT FAILED", passed=False)
-        lifecycle.begin_auto_bridge_repair()
+        lifecycle.record_generated_patch(
+            [{"action": "set_parameter", "parameter": "bad"}],
+            GeneratedPatchContext("/obj/geo1"),
+            original_context="Houdini network context",
+            original_request="Set MOVE_BODY ty.",
+            semantic_errors=["Operation 0: unknown reference"],
+        )
+        lifecycle.start_auto_semantic_repair(origin="generated")
+        self.assertEqual(lifecycle.begin_auto_semantic_repair(), 1)
         lifecycle.record_repaired_patch(
             [{"action": "set_parameter", "parameter": "bad"}],
             semantic_errors=["Operation 0: unknown reference"],
         )
-        lifecycle.finish_auto_bridge_validation_failure(
-            "The repaired PATCH failed local semantic validation; Bridge Check was not run.",
-            allow_manual_repair=False,
+        lifecycle.record_auto_semantic_repair_success()
+        lifecycle.start_auto_semantic_repair(origin="repaired")
+        self.assertEqual(lifecycle.begin_auto_semantic_repair(), 2)
+        lifecycle.record_repaired_patch([{"action": "set_parameter", "parameter": "ty"}])
+        lifecycle.record_auto_semantic_repair_success()
+        lifecycle.record_auto_semantic_validation_passed()
+        lifecycle.start_auto_bridge_validation(origin="semantic_repair")
+
+        self.assertTrue(lifecycle.can_check)
+        self.assertFalse(lifecycle.can_repair)
+        self.assertEqual(lifecycle.auto_semantic_repair_attempts, 2)
+        self.assertEqual(lifecycle.auto_repair_operations, 2)
+        self.assertIn("Local semantic validation 2 failed", lifecycle.auto_validation_text)
+        self.assertIn("Local semantic validation 3 passed", lifecycle.auto_validation_text)
+
+    def test_one_semantic_repair_then_pass_enters_bridge_check(self):
+        lifecycle = CheckLifecycle()
+        lifecycle.record_generated_patch(
+            [],
+            GeneratedPatchContext("/obj/geo1"),
+            original_context="Houdini network context",
+            original_request="Create an HDA.",
+            semantic_errors=["Operation 0: ref 'asset_box' is not a node"],
+        )
+        lifecycle.start_auto_semantic_repair(origin="generated")
+        self.assertEqual(lifecycle.begin_auto_semantic_repair(), 1)
+        lifecycle.record_repaired_patch([{"action": "create_node", "id": "asset"}])
+        lifecycle.record_auto_semantic_repair_success()
+        lifecycle.record_auto_semantic_validation_passed()
+        lifecycle.start_auto_bridge_validation(origin="semantic_repair")
+
+        self.assertTrue(lifecycle.can_check)
+        self.assertEqual(lifecycle.auto_semantic_repair_attempts, 1)
+        self.assertIn("Local semantic validation 2 passed", lifecycle.auto_validation_text)
+
+    def test_two_semantic_repairs_stop_with_manual_fallback_and_exact_errors(self):
+        lifecycle = CheckLifecycle()
+        semantic_errors = ["Operation 1: ref 'asset_box' is not a node"]
+        lifecycle.record_generated_patch(
+            [{"action": "create_network_box", "id": "asset_box"}],
+            GeneratedPatchContext("/obj/geo1"),
+            original_context="Houdini network context",
+            original_request="Create an HDA.",
+            semantic_errors=semantic_errors,
+        )
+        lifecycle.start_auto_semantic_repair(origin="generated")
+
+        for expected_attempt in range(1, MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS + 1):
+            self.assertEqual(lifecycle.begin_auto_semantic_repair(), expected_attempt)
+            lifecycle.record_repaired_patch([], semantic_errors=semantic_errors)
+            lifecycle.record_auto_semantic_repair_success()
+            lifecycle.start_auto_semantic_repair(origin="repaired")
+
+        self.assertFalse(lifecycle.can_auto_semantic_repair)
+        lifecycle.finish_auto_preparation_failure(
+            lifecycle.auto_repair_limit_detail("local_semantic_validation")
         )
 
-        self.assertFalse(lifecycle.can_check)
-        self.assertFalse(lifecycle.can_repair)
-        self.assertIn("Bridge Check was not run", lifecycle.auto_validation_text)
+        self.assertFalse(lifecycle.auto_validation_active)
+        self.assertTrue(lifecycle.can_repair)
+        self.assertEqual(lifecycle.repair_feedback.payload, {"errors": semantic_errors})
+        self.assertIn("Local Semantic Repair limit reached", lifecycle.auto_validation_text)
+
+    def test_semantic_repair_counts_toward_global_automatic_repair_guard(self):
+        lifecycle = CheckLifecycle()
+        lifecycle.record_generated_patch(
+            [],
+            GeneratedPatchContext("/obj/geo1"),
+            original_context="Houdini network context",
+            original_request="Set MOVE_BODY ty.",
+            semantic_errors=["Operation 0: unknown reference"],
+        )
+        lifecycle.start_auto_semantic_repair(origin="generated")
+        lifecycle.auto_repair_operations = MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION
+
+        self.assertFalse(lifecycle.can_auto_semantic_repair)
+        self.assertIn(
+            "safety limit reached",
+            lifecycle.auto_repair_limit_detail("local_semantic_validation"),
+        )
 
     def test_manual_intent_repair_can_reenter_automatic_bridge_validation(self):
         lifecycle = CheckLifecycle()

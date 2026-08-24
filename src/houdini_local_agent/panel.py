@@ -13,6 +13,7 @@ from .bridge_check import (
     GeneratedPatchContext,
     HoudiniContextChangedError,
     capture_generated_patch_context,
+    extract_bridge_check_diagnostics,
     resolve_guarded_execution_root,
     run_bridge_check,
     run_manual_execute,
@@ -21,20 +22,55 @@ from .check_state import (
     MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS,
     MAX_AUTO_INTENT_REPAIR_ATTEMPTS,
     MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION,
+    MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS,
     MAX_MANUAL_REPAIR_ATTEMPTS,
     CheckLifecycle,
 )
-from .context_export import export_selected_upstream_context
+from .context_export import (
+    export_current_network_context,
+    export_selected_upstream_context,
+)
+from .houdini_capabilities import (
+    InstalledSopCapabilityDiscovery,
+    affected_planned_sop_type_names,
+    capability_summary,
+)
+from .staged_generation import (
+    MAX_STAGE_BRIDGE_REPAIR_ATTEMPTS,
+    MAX_STAGE_SEMANTIC_REPAIR_ATTEMPTS,
+    GenerationPlan,
+    StagedGenerationLifecycle,
+    is_plan_lifecycle_error,
+)
 from .presentation import (
     LOCAL_AGENT_URL,
     build_execution_display,
+    build_followup_display,
     build_generation_display,
     build_houdini_check_display,
     build_intent_review_display,
+    build_stage_generation_display,
+    build_stage_split_display,
     format_service_indicator,
     service_unavailable_message,
 )
+from .requirements import HdaEnvironment, RequirementSelection
 from .service_manager import ServiceStatus, get_local_agent_service_manager
+
+
+_REQUIREMENT_SETTINGS_PREFIX = "modeling_requirements"
+_REQUIREMENT_SETTINGS_ORGANIZATION = "HoudiniLocalAgent"
+_REQUIREMENT_SETTINGS_APPLICATION = "ExperimentalPanel"
+_CONTROLLER_NULL_TOOLTIP = (
+    "Require centralized parameter controls on a wire-free controller Null when appropriate."
+)
+_HDA_CONTROLLER_TOOLTIP = "The HDA node is the controller for a finished asset."
+_CONTEXT_MODE_CURRENT_NETWORK = "current_network"
+_CONTEXT_MODE_SELECTED_UPSTREAM = "selected_upstream"
+_CURRENT_NETWORK_TOOLTIP = (
+    "Use the current SOP network as context. Works for empty networks and from-scratch generation."
+)
+_SELECTED_UPSTREAM_TOOLTIP = "Use the selected SOP node and its wired upstream dependencies."
 
 
 def create_panel() -> QtWidgets.QWidget:
@@ -51,14 +87,24 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.setProperty("houdiniStyle", True)
         self._network_manager = QtNetwork.QNetworkAccessManager(self)
         self._generate_reply: QtNetwork.QNetworkReply | None = None
+        self._followup_reply: QtNetwork.QNetworkReply | None = None
         self._repair_reply: QtNetwork.QNetworkReply | None = None
         self._review_reply: QtNetwork.QNetworkReply | None = None
         self._check_in_progress = False
         self._proposal_generation = 0
+        self._staged_generation: StagedGenerationLifecycle | None = None
+        self._houdini_capability_discovery = InstalledSopCapabilityDiscovery(
+            hou.sopNodeTypeCategory
+        )
         self._check_lifecycle = CheckLifecycle()
         self._service_model: str | None = None
         self._service_available = False
         self._service_state = "unknown"
+        self._service_owned_by_session = False
+        self._settings = QtCore.QSettings(
+            _REQUIREMENT_SETTINGS_ORGANIZATION,
+            _REQUIREMENT_SETTINGS_APPLICATION,
+        )
         self._service_manager = get_local_agent_service_manager()
         self._build_ui()
         self._render_check_lifecycle()
@@ -100,11 +146,17 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.start_service_button = QtWidgets.QPushButton("Start Service")
         self.start_service_button.setAutoDefault(False)
         self.start_service_button.setEnabled(False)
+        self.start_service_button.setToolTip(
+            "Start the Local Agent service for this Houdini session."
+        )
         service_layout.addWidget(self.start_service_button)
         self.stop_service_button = QtWidgets.QPushButton("Stop Service")
         self.stop_service_button.setAutoDefault(False)
         self.stop_service_button.setVisible(False)
         self.stop_service_button.setEnabled(False)
+        self.stop_service_button.setToolTip(
+            "Stop only the Local Agent service started by this Houdini session."
+        )
         service_layout.addWidget(self.stop_service_button)
         layout.addLayout(service_layout)
         self._set_service_indicator("unknown", "Checking Local Agent…")
@@ -112,28 +164,93 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         context_group = QtWidgets.QGroupBox("Context")
         context_layout = QtWidgets.QFormLayout(context_group)
         self.context_mode = QtWidgets.QComboBox()
-        self.context_mode.addItem("Selected + Upstream")
-        self.context_mode.setToolTip(
-            "Exports the first selected node and its wired upstream dependencies."
+        self.context_mode.addItem("Current Network", _CONTEXT_MODE_CURRENT_NETWORK)
+        self.context_mode.setItemData(
+            0, _CURRENT_NETWORK_TOOLTIP, QtCore.Qt.ItemDataRole.ToolTipRole
         )
+        self.context_mode.addItem("Selected + Upstream", _CONTEXT_MODE_SELECTED_UPSTREAM)
+        self.context_mode.setItemData(
+            1, _SELECTED_UPSTREAM_TOOLTIP, QtCore.Qt.ItemDataRole.ToolTipRole
+        )
+        self.context_mode.setCurrentIndex(1)
+        self._sync_context_mode_tooltip()
+        self.context_mode.currentIndexChanged.connect(self._sync_context_mode_tooltip)
         context_layout.addRow("Mode", self.context_mode)
         layout.addWidget(context_group)
+
+        self.requirements_group = QtWidgets.QGroupBox("Requirements")
+        requirements_layout = QtWidgets.QGridLayout(self.requirements_group)
+        requirements_layout.setHorizontalSpacing(10)
+        requirements_layout.setVerticalSpacing(4)
+        self.controller_null_requirement = QtWidgets.QCheckBox("Controller NULL")
+        self.controller_null_requirement.setToolTip(_CONTROLLER_NULL_TOOLTIP)
+        self.comments_requirement = QtWidgets.QCheckBox("Comments")
+        self.comments_requirement.setToolTip(
+            "Add concise comments for non-obvious module purpose or dependencies."
+        )
+        self.cleanup_requirement = QtWidgets.QCheckBox("Cleanup")
+        self.cleanup_requirement.setToolTip(
+            "Remove only clearly obsolete branches affected by this request."
+        )
+        self.network_boxes_requirement = QtWidgets.QCheckBox("Network Boxes")
+        self.network_boxes_requirement.setToolTip(
+            "Organize meaningful modules into focused, fitted black Network Boxes."
+        )
+        self.object_merges_requirement = QtWidgets.QCheckBox("Object Merges")
+        self.object_merges_requirement.setToolTip(
+            "Prefer Object Merges only for useful module or container boundaries."
+        )
+        self.create_hda_requirement = QtWidgets.QCheckBox("Create HDA")
+        self.create_hda_requirement.setToolTip(
+            "Build the requested procedural network as a reusable Houdini Digital Asset with exposed controls."
+        )
+        requirement_widgets = (
+            ("controller_null", self.controller_null_requirement, 0, 0),
+            ("comments", self.comments_requirement, 0, 1),
+            ("cleanup", self.cleanup_requirement, 0, 2),
+            ("network_boxes", self.network_boxes_requirement, 1, 0),
+            ("object_merges", self.object_merges_requirement, 1, 1),
+            ("create_hda", self.create_hda_requirement, 1, 2),
+        )
+        self._requirement_checkboxes: dict[str, QtWidgets.QCheckBox] = {}
+        for key, checkbox, row, column in requirement_widgets:
+            self._requirement_checkboxes[key] = checkbox
+            checkbox.setChecked(self._load_requirement_setting(key))
+            checkbox.toggled.connect(
+                lambda checked, setting_key=key: self._save_requirement_setting(
+                    setting_key, checked
+                )
+            )
+            requirements_layout.addWidget(checkbox, row, column)
+        self._apply_create_hda_requirement_state(
+            self.create_hda_requirement.isChecked(), persist=True
+        )
+        self.create_hda_requirement.toggled.connect(
+            self._handle_create_hda_requirement_toggled
+        )
+        requirements_layout.setColumnStretch(2, 1)
+        layout.addWidget(self.requirements_group)
 
         request_group = QtWidgets.QGroupBox("Request")
         request_layout = QtWidgets.QVBoxLayout(request_group)
         self.request_editor = QtWidgets.QPlainTextEdit()
         self.request_editor.setPlaceholderText("Add a Transform after this node…")
         self.request_editor.setMinimumHeight(110)
+        self.request_editor.setToolTip("Describe the Houdini change to propose.")
         request_layout.addWidget(self.request_editor)
         request_buttons = QtWidgets.QHBoxLayout()
         request_buttons.addStretch(1)
         self.generate_button = QtWidgets.QPushButton("Generate")
         self.generate_button.setDefault(True)
+        self.generate_button.setToolTip(
+            "Generate and automatically validate a PATCH for the current request."
+        )
         request_buttons.addWidget(self.generate_button)
         request_layout.addLayout(request_buttons)
         layout.addWidget(request_group)
 
         self.patch_group = QtWidgets.QGroupBox("Proposal")
+        self.patch_group.setToolTip("Read the exact structured PATCH proposed for execution.")
         patch_layout = QtWidgets.QVBoxLayout(self.patch_group)
         self.patch_output = QtWidgets.QPlainTextEdit()
         self.patch_output.setReadOnly(True)
@@ -158,6 +275,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         lower_layout.setSpacing(8)
 
         status_group = QtWidgets.QGroupBox("Status")
+        status_group.setToolTip("Shows proposal preparation and execution readiness.")
         status_layout = QtWidgets.QVBoxLayout(status_group)
         self.proposal_status_output = QtWidgets.QLabel(self._check_lifecycle.main_status_text)
         self.proposal_status_output.setWordWrap(True)
@@ -175,6 +293,17 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         execute_layout.addWidget(self.execute_button)
         lower_layout.addLayout(execute_layout)
 
+        self.followups_group = QtWidgets.QGroupBox("Next ideas")
+        self.followups_group.setToolTip(
+            "Optional requests based on the scene after a successful simple execution."
+        )
+        self.followups_layout = QtWidgets.QVBoxLayout(self.followups_group)
+        self.followups_status = QtWidgets.QLabel()
+        self.followups_status.setWordWrap(True)
+        self.followups_layout.addWidget(self.followups_status)
+        self.followups_group.setVisible(False)
+        lower_layout.addWidget(self.followups_group)
+
         self.diagnostics_toggle = QtWidgets.QToolButton()
         self.diagnostics_toggle.setText("Diagnostics")
         self.diagnostics_toggle.setCheckable(True)
@@ -182,6 +311,9 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.diagnostics_toggle.setArrowType(QtCore.Qt.ArrowType.RightArrow)
         self.diagnostics_toggle.setToolButtonStyle(
             QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.diagnostics_toggle.setToolTip(
+            "Show validation, repair, review, service, and execution details."
         )
         lower_layout.addWidget(self.diagnostics_toggle)
 
@@ -251,12 +383,15 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         manual_controls.addStretch(1)
         self.check_button = QtWidgets.QPushButton("Check")
         self.check_button.setEnabled(False)
+        self.check_button.setToolTip("Run a manual Classic Bridge preflight for the current PATCH.")
         manual_controls.addWidget(self.check_button)
         self.repair_button = QtWidgets.QPushButton("Repair")
         self.repair_button.setEnabled(False)
+        self.repair_button.setToolTip("Repair the current PATCH using the displayed diagnostic feedback.")
         manual_controls.addWidget(self.repair_button)
         self.review_button = QtWidgets.QPushButton("Review")
         self.review_button.setEnabled(False)
+        self.review_button.setToolTip("Review the checked PATCH against the original request and requirements.")
         manual_controls.addWidget(self.review_button)
         diagnostics_layout.addLayout(manual_controls)
         self.diagnostics_content.setVisible(False)
@@ -286,14 +421,57 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             QtCore.Qt.ArrowType.DownArrow if expanded else QtCore.Qt.ArrowType.RightArrow
         )
 
+    def _sync_context_mode_tooltip(self, _index: int | None = None) -> None:
+        """Keep the compact selector's tooltip aligned with its current mode."""
+        tooltip = self.context_mode.currentData(QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.context_mode.setToolTip(tooltip if isinstance(tooltip, str) else "")
+
+    def _load_requirement_setting(self, key: str) -> bool:
+        """Read one compact Local Agent preference without a wider settings framework."""
+        value = self._settings.value("%s/%s" % (_REQUIREMENT_SETTINGS_PREFIX, key), False)
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(value)
+
+    def _save_requirement_setting(self, key: str, checked: bool) -> None:
+        self._settings.setValue("%s/%s" % (_REQUIREMENT_SETTINGS_PREFIX, key), checked)
+
+    def _handle_create_hda_requirement_toggled(self, checked: bool) -> None:
+        """The finished HDA, rather than a Null, owns exposed user controls."""
+        self._apply_create_hda_requirement_state(checked, persist=True)
+
+    def _apply_create_hda_requirement_state(self, create_hda: bool, *, persist: bool) -> None:
+        """Normalize legacy persisted state safely, with Create HDA taking precedence."""
+        self.controller_null_requirement.setEnabled(not create_hda)
+        self.controller_null_requirement.setToolTip(
+            _HDA_CONTROLLER_TOOLTIP if create_hda else _CONTROLLER_NULL_TOOLTIP
+        )
+        if create_hda and self.controller_null_requirement.isChecked():
+            self.controller_null_requirement.setChecked(False)
+        if create_hda and persist:
+            self._save_requirement_setting("controller_null", False)
+
+    def _current_modeling_requirements(self) -> RequirementSelection:
+        """Capture all explicit selections for the next proposal generation."""
+        return RequirementSelection.from_mapping(
+            {
+                key: checkbox.isChecked()
+                for key, checkbox in self._requirement_checkboxes.items()
+            }
+        )
+
     def _set_service_indicator(self, state: str, message: str) -> None:
         self.agent_status_label.setText(format_service_indicator(state, message))
 
-    def _set_service_ready(self, model: str) -> None:
+    def _set_service_ready(self, model: str, *, owned_by_session: bool = True) -> None:
         self._service_available = True
         self._service_model = model
         self._service_state = "ready"
-        self._set_service_indicator("ready", "Local Agent ready — %s" % model)
+        self._service_owned_by_session = owned_by_session
+        self._set_service_indicator(
+            "ready",
+            "Local Agent ready — %s%s" % (model, "" if owned_by_session else " (external)"),
+        )
 
     def _set_service_unavailable(self) -> None:
         self._service_manager.report_service_unavailable(service_unavailable_message())
@@ -310,7 +488,9 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         elif self._service_state == "stopped":
             self._set_service_indicator("unknown", "Local Agent stopped")
         elif self._service_available and self._service_model:
-            self._set_service_ready(self._service_model)
+            self._set_service_ready(
+                self._service_model, owned_by_session=self._service_owned_by_session
+            )
         elif self._service_state in {"unavailable", "conflict"}:
             self._set_service_indicator("unavailable", "Local Agent unavailable")
         else:
@@ -321,6 +501,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._service_state = status.state
         self._service_model = status.model
         self._service_available = status.state == "ready"
+        self._service_owned_by_session = status.owned_by_session
         self.service_diagnostics_output.setPlainText(status.diagnostics)
         self.start_service_button.setVisible(
             status.state in {"unavailable", "stopped", "starting", "conflict"}
@@ -337,7 +518,9 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         )
         if not self._operation_in_progress():
             if status.state == "ready" and status.model:
-                self._set_service_ready(status.model)
+                self._set_service_ready(
+                    status.model, owned_by_session=status.owned_by_session
+                )
             elif status.state == "starting":
                 self._set_service_indicator("busy", "Starting Local Agent…")
             elif status.state == "stopping":
@@ -378,15 +561,20 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
 
         self._proposal_generation += 1
         proposal_generation = self._proposal_generation
+        requirements = self._current_modeling_requirements()
         self._check_lifecycle.begin_generation()
+        self._staged_generation = None
+        self._clear_followups()
         self.patch_output.clear()
-        self._set_local_validation("Waiting for structured Local Agent response…")
+        self._set_local_validation("Planning bounded Local Agent stages…")
         self._render_check_lifecycle()
 
         try:
             self._require_main_thread()
+            hda_environment = self._capture_hda_environment(requirements)
             generated_context = self._capture_generated_patch_context()
-            context = self._capture_selected_upstream_context()
+            context_mode = self._current_context_mode()
+            context = self._capture_generation_context(context_mode)
         except Exception as error:
             self._set_local_validation(str(error))
             self._check_lifecycle.finish_auto_preparation_failure(
@@ -395,18 +583,34 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             self._render_check_lifecycle()
             return
 
-        payload = json.dumps({"context": context, "request": request_text}).encode("utf-8")
-        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/generate" % LOCAL_AGENT_URL))
+        payload = json.dumps(
+            {
+                "context": context,
+                "request": request_text,
+                "requirements": requirements.to_dict(),
+                "hda_environment": (
+                    hda_environment.to_dict() if hda_environment is not None else None
+                ),
+            }
+        ).encode("utf-8")
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/plan" % LOCAL_AGENT_URL))
         request.setHeader(
             QtNetwork.QNetworkRequest.KnownHeaders.ContentTypeHeader,
             "application/json",
         )
         reply = self._network_manager.post(request, payload)
         self._generate_reply = reply
-        self._set_generate_busy(True, "Generating PATCH from the local Qwen model…")
+        self._set_generate_busy(True, "Planning proposal stages with the local Qwen model…")
         reply.finished.connect(
-            lambda: self._handle_generate_reply(
-                reply, generated_context, context, request_text, proposal_generation
+            lambda: self._handle_plan_reply(
+                reply,
+                generated_context,
+                context,
+                context_mode,
+                request_text,
+                requirements,
+                hda_environment,
+                proposal_generation,
             )
         )
 
@@ -422,6 +626,21 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             inspect_current_context=inspect_current_context,
             resolve_node=hou.node,
         )
+
+    @staticmethod
+    def _capture_hda_environment(
+        requirements: RequirementSelection,
+    ) -> HdaEnvironment | None:
+        """Read only Houdini's fixed, trusted HDA-extension capability query."""
+        if not requirements.create_hda:
+            return None
+        try:
+            return HdaEnvironment(default_file_extension=hou.hda.defaultFileExtension())
+        except Exception as error:
+            raise RuntimeError(
+                "Could not read Houdini's default HDA file extension for Create HDA: %s"
+                % error
+            ) from error
 
     def _capture_selected_upstream_context(self) -> str:
         """Use the Classic Bridge's read-only context/export API unchanged."""
@@ -444,32 +663,660 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             format_context=format_context_for_chatgpt,
         )
 
+    def _current_context_mode(self) -> str:
+        """Return the selected mode identifier, retaining the historic focused default."""
+        mode = self.context_mode.currentData()
+        return (
+            _CONTEXT_MODE_CURRENT_NETWORK
+            if mode == _CONTEXT_MODE_CURRENT_NETWORK
+            else _CONTEXT_MODE_SELECTED_UPSTREAM
+        )
+
+    def _capture_generation_context(self, context_mode: str | None = None) -> str:
+        """Export the explicitly chosen read-only context without changing modes."""
+        if (context_mode or self._current_context_mode()) == _CONTEXT_MODE_CURRENT_NETWORK:
+            return self._capture_current_network_context()
+        return self._capture_selected_upstream_context()
+
+    def _capture_current_network_context(self) -> str:
+        """Use Classic Bridge's whole-current-network inspector, including empty SOPs."""
+        try:
+            from houdini_chat_bridge.context import inspect_current_network
+            from houdini_chat_bridge.formatting import format_context_for_chatgpt
+        except ImportError as error:
+            raise RuntimeError(
+                "Classic Houdini Chat Bridge context export is unavailable. "
+                "Install its development package before generating."
+            ) from error
+
+        return export_current_network_context(
+            inspect_current_network=inspect_current_network,
+            format_context=format_context_for_chatgpt,
+        )
+
+    def _handle_plan_reply(
+        self,
+        reply: QtNetwork.QNetworkReply,
+        generated_context: GeneratedPatchContext,
+        original_context: str,
+        original_context_mode: str,
+        original_request: str,
+        original_requirements: RequirementSelection,
+        original_hda_environment: HdaEnvironment | None,
+        proposal_generation: int,
+    ) -> None:
+        next_action = False
+        try:
+            if proposal_generation != self._proposal_generation:
+                return
+            status = _http_status(reply)
+            if status != 200:
+                response_text = _reply_text(reply)
+                message = (
+                    "Create-HDA proposal needs attention.\n%s"
+                    % _structured_error_detail(response_text)
+                    if _is_invalid_hda_stage_plan_error(response_text)
+                    else _operation_error_message(
+                        "Planning", status, response_text, reply.errorString()
+                    )
+                )
+                self._set_local_validation(message)
+                if status is None:
+                    self._set_service_unavailable()
+                self._check_lifecycle.finish_auto_preparation_failure(
+                    message, allow_manual_repair=False
+                )
+                return
+            if not self._guard_generated_context(generated_context):
+                return
+            payload = _json_reply(reply)
+            if not isinstance(payload, dict):
+                raise ValueError("Plan response must be a JSON object.")
+            plan = GenerationPlan.from_payload(payload.get("plan"))
+            self._staged_generation = StagedGenerationLifecycle(
+                plan=plan,
+                requires_hda=original_requirements.create_hda,
+            )
+            self._check_lifecycle.record_generation_progress(
+                self._staged_generation.status_text()
+            )
+            self._set_local_validation(
+                "GENERATION PLAN\n\n%s\n\n%s"
+                % (
+                    plan.summary,
+                    "\n".join(
+                        "%d. %s%s"
+                        % (
+                            index + 1,
+                            stage.title,
+                            " — %s" % stage.role if stage.role != "general" else "",
+                        )
+                        for index, stage in enumerate(plan.stages)
+                    ),
+                )
+            )
+            next_action = True
+        except (ValueError, json.JSONDecodeError) as error:
+            message = "Planning failed.\nCould not display the Local Agent plan: %s" % error
+            self._set_local_validation(message)
+            self._check_lifecycle.finish_auto_preparation_failure(
+                message, allow_manual_repair=False
+            )
+        finally:
+            self._generate_reply = None
+            self._set_generate_busy(False)
+            self._render_check_lifecycle()
+            if next_action:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._start_next_generation_stage(
+                        generated_context=generated_context,
+                        original_context=original_context,
+                        original_context_mode=original_context_mode,
+                        original_request=original_request,
+                        original_requirements=original_requirements,
+                        original_hda_environment=original_hda_environment,
+                        proposal_generation=proposal_generation,
+                    ),
+                )
+            reply.deleteLater()
+
+    def _start_next_generation_stage(
+        self,
+        *,
+        generated_context: GeneratedPatchContext,
+        original_context: str,
+        original_context_mode: str,
+        original_request: str,
+        original_requirements: RequirementSelection,
+        original_hda_environment: HdaEnvironment | None,
+        proposal_generation: int,
+    ) -> None:
+        staged = self._staged_generation
+        if (
+            proposal_generation != self._proposal_generation
+            or staged is None
+            or self._operation_in_progress()
+        ):
+            return
+        if staged.complete:
+            self._finalize_staged_generation(
+                generated_context=generated_context,
+                original_context=original_context,
+                original_context_mode=original_context_mode,
+                original_request=original_request,
+                original_requirements=original_requirements,
+                original_hda_environment=original_hda_environment,
+                proposal_generation=proposal_generation,
+            )
+            return
+        if not self._guard_generated_context(generated_context):
+            self._staged_generation = None
+            return
+        self._post_stage_request(
+            endpoint="generate-stage",
+            generated_context=generated_context,
+            original_context=original_context,
+            original_context_mode=original_context_mode,
+            original_request=original_request,
+            original_requirements=original_requirements,
+            original_hda_environment=original_hda_environment,
+            proposal_generation=proposal_generation,
+            stage_operations=None,
+            semantic_errors=None,
+        )
+
+    def _start_stage_semantic_repair(
+        self,
+        *,
+        generated_context: GeneratedPatchContext,
+        original_context: str,
+        original_context_mode: str,
+        original_request: str,
+        original_requirements: RequirementSelection,
+        original_hda_environment: HdaEnvironment | None,
+        proposal_generation: int,
+        stage_operations: list[Any],
+        semantic_errors: list[str],
+    ) -> None:
+        staged = self._staged_generation
+        if (
+            proposal_generation != self._proposal_generation
+            or staged is None
+            or self._operation_in_progress()
+        ):
+            return
+        try:
+            attempt = staged.begin_stage_semantic_repair()
+        except RuntimeError:
+            stage = staged.current_stage
+            title = stage.title if stage is not None else "Current"
+            self._check_lifecycle.finish_auto_preparation_failure(
+                'Stage "%s" could not produce a valid PATCH fragment.' % title,
+                allow_manual_repair=False,
+            )
+            self._render_check_lifecycle()
+            return
+        self._check_lifecycle.record_generation_progress(staged.status_text())
+        self._render_check_lifecycle()
+        self._post_stage_request(
+            endpoint="repair-stage",
+            generated_context=generated_context,
+            original_context=original_context,
+            original_context_mode=original_context_mode,
+            original_request=original_request,
+            original_requirements=original_requirements,
+            original_hda_environment=original_hda_environment,
+            proposal_generation=proposal_generation,
+            stage_operations=stage_operations,
+            semantic_errors=semantic_errors,
+            repair_attempt=attempt,
+        )
+
+    def _start_stage_split(
+        self,
+        *,
+        generated_context: GeneratedPatchContext,
+        original_context: str,
+        original_context_mode: str,
+        original_request: str,
+        original_requirements: RequirementSelection,
+        original_hda_environment: HdaEnvironment | None,
+        proposal_generation: int,
+    ) -> None:
+        """Re-plan only one stage after both of its bounded outputs truncated."""
+        staged = self._staged_generation
+        if (
+            proposal_generation != self._proposal_generation
+            or staged is None
+            or self._operation_in_progress()
+        ):
+            return
+        if not self._guard_generated_context(generated_context):
+            self._staged_generation = None
+            return
+        stage = staged.current_stage
+        if stage is None:
+            return
+        try:
+            staged.begin_stage_split()
+        except RuntimeError as error:
+            self._set_local_validation(str(error))
+            self._check_lifecycle.finish_auto_preparation_failure(
+                'Stage "%s" could not be divided into smaller PATCH fragments.' % stage.title,
+                allow_manual_repair=False,
+            )
+            self._render_check_lifecycle()
+            return
+        payload = json.dumps(
+            {
+                "context": original_context,
+                "request": original_request,
+                "requirements": original_requirements.to_dict(),
+                "hda_environment": (
+                    original_hda_environment.to_dict()
+                    if original_hda_environment is not None
+                    else None
+                ),
+                "plan": staged.plan.to_dict(),
+                "stage": staged.stage_payload(),
+                "previous_operations": staged.accepted_operations,
+                "hda_asset_ref": staged.hda_asset_ref,
+            }
+        ).encode("utf-8")
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/split-stage" % LOCAL_AGENT_URL))
+        request.setHeader(
+            QtNetwork.QNetworkRequest.KnownHeaders.ContentTypeHeader,
+            "application/json",
+        )
+        reply = self._network_manager.post(request, payload)
+        self._generate_reply = reply
+        self._check_lifecycle.record_generation_progress(staged.status_text())
+        self._set_generate_busy(True, "Dividing stage %d/%d: %s" % (
+            staged.current_stage_index + 1,
+            staged.stage_count,
+            stage.title,
+        ))
+        reply.finished.connect(
+            lambda: self._handle_stage_split_reply(
+                reply,
+                generated_context=generated_context,
+                original_context=original_context,
+                original_context_mode=original_context_mode,
+                original_request=original_request,
+                original_requirements=original_requirements,
+                original_hda_environment=original_hda_environment,
+                proposal_generation=proposal_generation,
+            )
+        )
+
+    def _post_stage_request(
+        self,
+        *,
+        endpoint: str,
+        generated_context: GeneratedPatchContext,
+        original_context: str,
+        original_context_mode: str,
+        original_request: str,
+        original_requirements: RequirementSelection,
+        original_hda_environment: HdaEnvironment | None,
+        proposal_generation: int,
+        stage_operations: list[Any] | None,
+        semantic_errors: list[str] | None,
+        repair_attempt: int | None = None,
+    ) -> None:
+        staged = self._staged_generation
+        if staged is None or staged.current_stage is None:
+            return
+        stage = staged.current_stage
+        payload_data: dict[str, Any] = {
+            "context": original_context,
+            "request": original_request,
+            "requirements": original_requirements.to_dict(),
+            "hda_environment": (
+                original_hda_environment.to_dict()
+                if original_hda_environment is not None
+                else None
+            ),
+            "plan": staged.plan.to_dict(),
+            "stage": staged.stage_payload(),
+            "previous_operations": staged.accepted_operations,
+            "hda_asset_ref": staged.hda_asset_ref,
+        }
+        if endpoint == "repair-stage":
+            payload_data["stage_operations"] = stage_operations or []
+            payload_data["errors"] = semantic_errors or []
+        payload = json.dumps(payload_data).encode("utf-8")
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/%s" % (LOCAL_AGENT_URL, endpoint)))
+        request.setHeader(
+            QtNetwork.QNetworkRequest.KnownHeaders.ContentTypeHeader,
+            "application/json",
+        )
+        reply = self._network_manager.post(request, payload)
+        self._generate_reply = reply
+        verb = "Repairing" if endpoint == "repair-stage" else "Generating"
+        self._set_generate_busy(
+            True,
+            "%s stage %d/%d: %s%s"
+            % (
+                verb,
+                staged.current_stage_index + 1,
+                staged.stage_count,
+                stage.title,
+                " (semantic repair %d/%d)" % (
+                    repair_attempt,
+                    MAX_STAGE_SEMANTIC_REPAIR_ATTEMPTS,
+                )
+                if repair_attempt is not None
+                else "",
+            ),
+        )
+        reply.finished.connect(
+            lambda: self._handle_stage_reply(
+                reply,
+                generated_context=generated_context,
+                original_context=original_context,
+                original_context_mode=original_context_mode,
+                original_request=original_request,
+                original_requirements=original_requirements,
+                original_hda_environment=original_hda_environment,
+                proposal_generation=proposal_generation,
+            )
+        )
+
+    def _handle_stage_split_reply(
+        self,
+        reply: QtNetwork.QNetworkReply,
+        *,
+        generated_context: GeneratedPatchContext,
+        original_context: str,
+        original_context_mode: str,
+        original_request: str,
+        original_requirements: RequirementSelection,
+        original_hda_environment: HdaEnvironment | None,
+        proposal_generation: int,
+    ) -> None:
+        start_next_stage = False
+        try:
+            staged = self._staged_generation
+            if proposal_generation != self._proposal_generation or staged is None:
+                return
+            status = _http_status(reply)
+            if status != 200:
+                message = _operation_error_message(
+                    "Stage split", status, _reply_text(reply), reply.errorString()
+                )
+                self._set_local_validation(message)
+                if status is None:
+                    self._set_service_unavailable()
+                stage = staged.current_stage
+                self._check_lifecycle.finish_auto_preparation_failure(
+                    'Stage "%s" could not be divided into smaller PATCH fragments.\n%s'
+                    % (stage.title if stage is not None else "Current", message),
+                    allow_manual_repair=False,
+                )
+                return
+            if not self._guard_generated_context(generated_context):
+                self._staged_generation = None
+                return
+            display = build_stage_split_display(_json_reply(reply))
+            parent_stage = staged.current_stage
+            staged.replace_current_stage(
+                parent_stage_id=display.parent_stage_id,
+                stages=display.stages,
+            )
+            self._set_local_validation(
+                "STAGE DIVIDED\n\n%s was divided into %d smaller steps. "
+                "Earlier accepted PATCH operations remain unchanged."
+                % (
+                    parent_stage.title if parent_stage is not None else display.parent_stage_id,
+                    len(display.stages),
+                )
+            )
+            self._check_lifecycle.record_generation_progress(staged.status_text())
+            start_next_stage = True
+        except (ValueError, RuntimeError, json.JSONDecodeError) as error:
+            message = "Stage split failed.\nCould not display the Local Agent response: %s" % error
+            self._set_local_validation(message)
+            self._check_lifecycle.finish_auto_preparation_failure(
+                message, allow_manual_repair=False
+            )
+        finally:
+            self._generate_reply = None
+            self._set_generate_busy(False)
+            self._render_check_lifecycle()
+            if start_next_stage:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._start_next_generation_stage(
+                        generated_context=generated_context,
+                        original_context=original_context,
+                        original_context_mode=original_context_mode,
+                        original_request=original_request,
+                        original_requirements=original_requirements,
+                        original_hda_environment=original_hda_environment,
+                        proposal_generation=proposal_generation,
+                    ),
+                )
+            reply.deleteLater()
+
+    def _handle_stage_reply(
+        self,
+        reply: QtNetwork.QNetworkReply,
+        *,
+        generated_context: GeneratedPatchContext,
+        original_context: str,
+        original_context_mode: str,
+        original_request: str,
+        original_requirements: RequirementSelection,
+        original_hda_environment: HdaEnvironment | None,
+        proposal_generation: int,
+    ) -> None:
+        next_action: str | None = None
+        repair_operations: list[Any] | None = None
+        repair_errors: list[str] | None = None
+        try:
+            staged = self._staged_generation
+            if proposal_generation != self._proposal_generation or staged is None:
+                return
+            status = _http_status(reply)
+            if status != 200:
+                response_text = _reply_text(reply)
+                if _is_output_truncated_error(response_text) and staged.can_split_current_stage:
+                    self._set_local_validation(
+                        "Stage output reached both bounded limits. Dividing this stage into smaller steps…"
+                    )
+                    next_action = "split_stage"
+                    return
+                message = _operation_error_message(
+                    "Stage generation", status, response_text, reply.errorString()
+                )
+                self._set_local_validation(message)
+                if status is None:
+                    self._set_service_unavailable()
+                stage = staged.current_stage
+                self._check_lifecycle.finish_auto_preparation_failure(
+                    'Stage "%s" could not produce a valid PATCH fragment.\n%s'
+                    % (stage.title if stage is not None else "Current", message),
+                    allow_manual_repair=False,
+                )
+                return
+            if not self._guard_generated_context(generated_context):
+                self._staged_generation = None
+                return
+            display = build_stage_generation_display(_json_reply(reply))
+            stage_number = staged.current_stage_index + 1
+            accepted = staged.accept_fragment(
+                stage_id=display.stage_id,
+                operations=display.operations,
+                semantic_errors=display.semantic_errors,
+            )
+            self._set_local_validation(
+                "STAGE %d/%d\n%s\n\nLOCAL SEMANTIC VALIDATION\n%s"
+                % (
+                    stage_number,
+                    staged.stage_count,
+                    display.message,
+                    "✓ Cumulative PATCH passed"
+                    if accepted
+                    else "✗ " + "\n✗ ".join(display.semantic_errors),
+                )
+            )
+            self.patch_output.setPlainText(
+                json.dumps(staged.accepted_operations, indent=2, sort_keys=True, ensure_ascii=False)
+            )
+            self._check_lifecycle.record_generation_progress(staged.status_text())
+            if accepted:
+                next_action = "next_stage" if not staged.complete else "finalize"
+            else:
+                repair_operations = display.operations
+                repair_errors = display.semantic_errors
+                if is_plan_lifecycle_error(display.semantic_errors):
+                    self._check_lifecycle.finish_auto_preparation_failure(
+                        "Invalid HDA lifecycle plan. Stage-local repair cannot safely "
+                        "move work across the accepted conversion boundary.",
+                        allow_manual_repair=False,
+                    )
+                elif staged.stage_semantic_repair_attempts < MAX_STAGE_SEMANTIC_REPAIR_ATTEMPTS:
+                    next_action = "repair_stage"
+                else:
+                    stage = staged.current_stage
+                    self._check_lifecycle.finish_auto_preparation_failure(
+                        'Stage "%s" could not produce a valid PATCH fragment.'
+                        % (stage.title if stage is not None else "Current"),
+                        allow_manual_repair=False,
+                    )
+        except (ValueError, json.JSONDecodeError) as error:
+            message = "Stage generation failed.\nCould not display the Local Agent response: %s" % error
+            self._set_local_validation(message)
+            self._check_lifecycle.finish_auto_preparation_failure(
+                message, allow_manual_repair=False
+            )
+        finally:
+            self._generate_reply = None
+            self._set_generate_busy(False)
+            self._render_check_lifecycle()
+            if next_action == "next_stage":
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._start_next_generation_stage(
+                        generated_context=generated_context,
+                        original_context=original_context,
+                        original_context_mode=original_context_mode,
+                        original_request=original_request,
+                        original_requirements=original_requirements,
+                        original_hda_environment=original_hda_environment,
+                        proposal_generation=proposal_generation,
+                    ),
+                )
+            elif next_action == "finalize":
+                self._finalize_staged_generation(
+                    generated_context=generated_context,
+                    original_context=original_context,
+                    original_context_mode=original_context_mode,
+                    original_request=original_request,
+                    original_requirements=original_requirements,
+                    original_hda_environment=original_hda_environment,
+                    proposal_generation=proposal_generation,
+                )
+            elif next_action == "repair_stage" and repair_operations is not None and repair_errors is not None:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._start_stage_semantic_repair(
+                        generated_context=generated_context,
+                        original_context=original_context,
+                        original_context_mode=original_context_mode,
+                        original_request=original_request,
+                        original_requirements=original_requirements,
+                        original_hda_environment=original_hda_environment,
+                        proposal_generation=proposal_generation,
+                        stage_operations=repair_operations,
+                        semantic_errors=repair_errors,
+                    ),
+                )
+            elif next_action == "split_stage":
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._start_stage_split(
+                        generated_context=generated_context,
+                        original_context=original_context,
+                        original_context_mode=original_context_mode,
+                        original_request=original_request,
+                        original_requirements=original_requirements,
+                        original_hda_environment=original_hda_environment,
+                        proposal_generation=proposal_generation,
+                    ),
+                )
+            reply.deleteLater()
+
+    def _finalize_staged_generation(
+        self,
+        *,
+        generated_context: GeneratedPatchContext,
+        original_context: str,
+        original_context_mode: str,
+        original_request: str,
+        original_requirements: RequirementSelection,
+        original_hda_environment: HdaEnvironment | None,
+        proposal_generation: int,
+    ) -> None:
+        staged = self._staged_generation
+        if (
+            proposal_generation != self._proposal_generation
+            or staged is None
+            or not staged.complete
+            or not self._guard_generated_context(generated_context)
+        ):
+            return
+        assembled_patch = list(staged.accepted_operations)
+        self.patch_output.setPlainText(
+            json.dumps(assembled_patch, indent=2, sort_keys=True, ensure_ascii=False)
+        )
+        self._set_local_validation(
+            "STAGED GENERATION\n\n✓ All %d stage(s) completed\n"
+            "✓ Final cumulative Local Semantic Validation passed"
+            % staged.stage_count
+        )
+        self._check_lifecycle.record_generated_patch(
+            assembled_patch,
+            generated_context,
+            original_context=original_context,
+            original_context_mode=original_context_mode,
+            original_request=original_request,
+            original_requirements=original_requirements,
+            original_hda_environment=original_hda_environment,
+            semantic_errors=[],
+        )
+        self._render_check_lifecycle()
+        self._queue_auto_bridge_validation(
+            origin="generated",
+            proposal_generation=proposal_generation,
+        )
+
     def _handle_generate_reply(
         self,
         reply: QtNetwork.QNetworkReply,
         generated_context: GeneratedPatchContext,
         original_context: str,
+        original_context_mode: str,
         original_request: str,
+        original_requirements: RequirementSelection,
+        original_hda_environment: HdaEnvironment | None,
         proposal_generation: int,
     ) -> None:
         try:
             if proposal_generation != self._proposal_generation:
                 return
-            if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
-                self._set_local_validation(
-                    "%s\n%s" % (service_unavailable_message(), reply.errorString())
-                )
-                self._set_service_unavailable()
-                self._check_lifecycle.finish_auto_preparation_failure(
-                    "Local Agent generation request failed.", allow_manual_repair=False
-                )
-                return
             status = _http_status(reply)
             if status != 200:
-                self._set_local_validation(_http_error_message(status, _reply_text(reply)))
-                self._set_service_unavailable()
+                message = _operation_error_message(
+                    "Generation", status, _reply_text(reply), reply.errorString()
+                )
+                self._set_local_validation(message)
+                if status is None:
+                    self._set_service_unavailable()
                 self._check_lifecycle.finish_auto_preparation_failure(
-                    "Local Agent generation request failed.", allow_manual_repair=False
+                    message, allow_manual_repair=False
                 )
                 return
 
@@ -482,25 +1329,26 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 display.patch,
                 generated_context,
                 original_context=original_context,
+                original_context_mode=original_context_mode,
                 original_request=original_request,
+                original_requirements=original_requirements,
+                original_hda_environment=original_hda_environment,
                 semantic_errors=display.semantic_errors,
             )
             self._render_check_lifecycle()
             if display.has_semantic_errors:
-                self._check_lifecycle.finish_auto_preparation_failure(
-                    "Generated PATCH failed local semantic validation; Bridge Check was not started.",
-                    allow_manual_repair=False,
+                self._queue_auto_semantic_repair(
+                    origin="generated",
+                    proposal_generation=proposal_generation,
                 )
-                self._render_check_lifecycle()
                 return
             self._queue_auto_bridge_validation(
                 origin="generated",
                 proposal_generation=proposal_generation,
             )
         except (ValueError, json.JSONDecodeError) as error:
-            message = "Could not display the Local Agent response: %s" % error
+            message = "Generation failed.\nCould not display the Local Agent response: %s" % error
             self._set_local_validation(message)
-            self._set_service_unavailable()
             self._check_lifecycle.finish_auto_preparation_failure(
                 message, allow_manual_repair=False
             )
@@ -550,6 +1398,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         proposal_revision: int,
     ) -> None:
         next_action: str | None = None
+        bridge_repair_stage_id: str | None = None
+        bridge_repair_diagnostics: list[Any] = []
         try:
             if (
                 proposal_generation != self._proposal_generation
@@ -586,7 +1436,48 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 if display.passed:
                     next_action = "review"
                 else:
-                    if self._check_lifecycle.can_auto_bridge_repair:
+                    staged = self._staged_generation
+                    if staged is not None and staged.complete:
+                        diagnostics = extract_bridge_check_diagnostics(result)
+                        operation_indices = [
+                            diagnostic.operation_index
+                            for diagnostic in diagnostics
+                            if diagnostic.operation_index is not None
+                        ]
+                        stage = staged.earliest_stage_for_operation_indices(operation_indices)
+                        if stage is None:
+                            self._check_lifecycle.finish_auto_preparation_failure(
+                                "Classic Bridge reported a failure that could not be mapped to a generated stage."
+                            )
+                        elif not staged.can_repair_bridge_stage(stage.id):
+                            self._check_lifecycle.finish_auto_preparation_failure(
+                                'Automatic Stage Bridge Repair limit reached for "%s".'
+                                % stage.title
+                            )
+                        elif not self._check_lifecycle.can_auto_stage_bridge_repair:
+                            self._check_lifecycle.finish_auto_preparation_failure(
+                                self._check_lifecycle.auto_repair_limit_detail("bridge_check")
+                            )
+                        else:
+                            bridge_repair_stage_id = stage.id
+                            bridge_repair_diagnostics = [
+                                diagnostic
+                                for diagnostic in diagnostics
+                                if staged.stage_for_operation_index(
+                                    diagnostic.operation_index
+                                )
+                                == stage
+                            ]
+                            self._check_lifecycle.record_stage_bridge_mapping(
+                                stage_title=stage.title,
+                                operation_indices=[
+                                    diagnostic.operation_index
+                                    for diagnostic in bridge_repair_diagnostics
+                                    if diagnostic.operation_index is not None
+                                ],
+                            )
+                            next_action = "stage_bridge_repair"
+                    elif self._check_lifecycle.can_auto_bridge_repair:
                         next_action = "repair"
                     else:
                         self._check_lifecycle.finish_auto_preparation_failure(
@@ -611,6 +1502,19 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                     0,
                     lambda: self._start_repair(
                         automatic=True,
+                        proposal_generation=proposal_generation,
+                    ),
+                )
+            elif (
+                next_action == "stage_bridge_repair"
+                and bridge_repair_stage_id is not None
+                and bridge_repair_diagnostics
+            ):
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._start_stage_bridge_repair(
+                        stage_id=bridge_repair_stage_id,
+                        diagnostics=bridge_repair_diagnostics,
                         proposal_generation=proposal_generation,
                     ),
                 )
@@ -645,6 +1549,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
 
     def _run_execute(self, *, proposal_generation: int, proposal_revision: int) -> None:
         """Final dry-run and one Classic Bridge execution in Houdini's UI thread."""
+        successful_execution = False
         try:
             if (
                 proposal_generation != self._proposal_generation
@@ -679,6 +1584,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             display = build_execution_display(run.execution_result)
             if display.passed:
                 self._check_lifecycle.record_execution_success(display.status_text)
+                successful_execution = True
             else:
                 self._check_lifecycle.record_execution_failure(display.status_text)
         except HoudiniContextChangedError:
@@ -692,6 +1598,11 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         finally:
             self._set_execute_busy(False)
             self._render_check_lifecycle()
+            if successful_execution:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._request_followups(proposal_generation=proposal_generation),
+                )
 
     def _repair(self) -> None:
         """Manually repair the current explicit diagnosis."""
@@ -700,12 +1611,122 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             proposal_generation=self._proposal_generation,
         )
 
+    def _request_followups(self, *, proposal_generation: int) -> None:
+        """Read the post-execution scene before asking for optional simple next ideas."""
+        staged = self._staged_generation
+        if (
+            proposal_generation != self._proposal_generation
+            or staged is None
+            or not staged.is_simple
+            or not self._check_lifecycle.execution_succeeded
+        ):
+            return
+        try:
+            self._require_main_thread()
+            context = self._capture_generation_context(
+                self._check_lifecycle.original_context_mode
+            )
+            original_request = self._check_lifecycle.original_request
+            original_requirements = self._check_lifecycle.original_requirements
+            patch = self._check_lifecycle.patch
+            if (
+                original_request is None
+                or original_requirements is None
+                or patch is None
+            ):
+                raise RuntimeError("The executed proposal no longer has complete follow-up context.")
+        except Exception:
+            self._show_followups_unavailable()
+            return
+        payload = json.dumps(
+            {
+                "context": context,
+                "request": original_request,
+                "requirements": original_requirements.to_dict(),
+                "patch": patch,
+            }
+        ).encode("utf-8")
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/followups" % LOCAL_AGENT_URL))
+        request.setHeader(
+            QtNetwork.QNetworkRequest.KnownHeaders.ContentTypeHeader,
+            "application/json",
+        )
+        reply = self._network_manager.post(request, payload)
+        self._followup_reply = reply
+        self.followups_group.setVisible(True)
+        self.followups_status.setText("Finding next ideas…")
+        reply.finished.connect(
+            lambda: self._handle_followups_reply(
+                reply,
+                proposal_generation=proposal_generation,
+            )
+        )
+
+    def _handle_followups_reply(
+        self, reply: QtNetwork.QNetworkReply, *, proposal_generation: int
+    ) -> None:
+        try:
+            if proposal_generation != self._proposal_generation:
+                return
+            status = _http_status(reply)
+            if status != 200:
+                if status is None:
+                    self._set_service_unavailable()
+                self._show_followups_unavailable()
+                return
+            display = build_followup_display(_json_reply(reply))
+            self._render_followups(display.suggestions)
+        except (ValueError, json.JSONDecodeError):
+            self._show_followups_unavailable()
+        finally:
+            self._followup_reply = None
+            reply.deleteLater()
+
+    def _render_followups(self, suggestions: list[tuple[str, str]]) -> None:
+        self._clear_followups(clear_group=False)
+        self.followups_group.setVisible(True)
+        if not suggestions:
+            self.followups_status.setText("No additional ideas right now.")
+            return
+        self.followups_status.setText("Optional — selecting an idea only fills Request.")
+        for title, prompt in suggestions:
+            button = QtWidgets.QToolButton()
+            button.setText(title)
+            button.setToolTip(prompt)
+            button.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextOnly)
+            button.clicked.connect(
+                lambda _checked=False, suggestion=prompt: self._populate_followup_request(
+                    suggestion
+                )
+            )
+            self.followups_layout.addWidget(button)
+
+    def _populate_followup_request(self, prompt: str) -> None:
+        """Preserve user agency: an idea edits text only and never starts work."""
+        self.request_editor.setPlainText(prompt)
+
+    def _show_followups_unavailable(self) -> None:
+        self._clear_followups(clear_group=False)
+        self.followups_group.setVisible(True)
+        self.followups_status.setText("Next ideas unavailable.")
+
+    def _clear_followups(self, *, clear_group: bool = True) -> None:
+        while self.followups_layout.count() > 1:
+            item = self.followups_layout.takeAt(1)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.followups_status.clear()
+        if clear_group:
+            self.followups_group.setVisible(False)
+
     def _start_repair(self, *, automatic: bool, proposal_generation: int) -> None:
         if proposal_generation != self._proposal_generation or self._operation_in_progress():
             return
         if automatic:
             if not (
-                self._check_lifecycle.can_auto_bridge_repair
+                self._check_lifecycle.can_auto_semantic_repair
+                or self._check_lifecycle.can_auto_bridge_repair
                 or self._check_lifecycle.can_auto_intent_repair
             ):
                 return
@@ -724,9 +1745,20 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             repair_feedback = self._check_lifecycle.repair_feedback
             if repair_feedback is None:
                 return
+            original_requirements = self._check_lifecycle.original_requirements
+            if original_requirements is None:
+                raise RuntimeError("The current proposal has no requirement selections.")
+            original_hda_environment = self._check_lifecycle.original_hda_environment
+            if original_requirements.create_hda and original_hda_environment is None:
+                raise RuntimeError(
+                    "The current Create HDA proposal has no trusted Houdini extension metadata."
+                )
             proposal_revision = self._check_lifecycle.proposal_revision
             if automatic:
-                if repair_feedback.source == "bridge_check":
+                if repair_feedback.source == "local_semantic_validation":
+                    attempt = self._check_lifecycle.begin_auto_semantic_repair()
+                    busy_message = "Running automatic Local Semantic Repair %d…" % attempt
+                elif repair_feedback.source == "bridge_check":
                     attempt = self._check_lifecycle.begin_auto_bridge_repair()
                     busy_message = "Running automatic Bridge Repair %d…" % attempt
                 else:
@@ -737,9 +1769,23 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 busy_message = (
                     "Repairing PATCH with real Houdini preflight feedback…"
                     if repair_feedback.source == "bridge_check"
-                    else "Repairing PATCH with Intent Review feedback…"
+                    else (
+                        "Repairing PATCH with local semantic validation feedback…"
+                        if repair_feedback.source == "local_semantic_validation"
+                        else "Repairing PATCH with Intent Review feedback…"
+                    )
                 )
-            if repair_feedback.source == "bridge_check":
+            if repair_feedback.source == "local_semantic_validation":
+                semantic_payload = repair_feedback.payload
+                feedback_payload = {
+                    "source": "local_semantic_validation",
+                    "errors": (
+                        list(semantic_payload.get("errors", []))
+                        if isinstance(semantic_payload, dict)
+                        else [str(semantic_payload)]
+                    ),
+                }
+            elif repair_feedback.source == "bridge_check":
                 feedback_payload = {
                     "source": "bridge_check",
                     "check_error": repair_feedback.payload,
@@ -754,6 +1800,12 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 {
                     "context": self._check_lifecycle.original_context,
                     "request": self._check_lifecycle.original_request,
+                    "requirements": original_requirements.to_dict(),
+                    "hda_environment": (
+                        original_hda_environment.to_dict()
+                        if original_hda_environment is not None
+                        else None
+                    ),
                     "patch": self._check_lifecycle.patch,
                     "feedback": feedback_payload,
                 }
@@ -801,33 +1853,24 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         proposal_generation: int,
         proposal_revision: int,
     ) -> None:
-        next_validation = False
+        next_validation: str | None = None
         try:
             if (
                 proposal_generation != self._proposal_generation
                 or not self._check_lifecycle.is_current_proposal(proposal_revision)
             ):
                 return
-            if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
-                self._set_local_validation(
-                    "Repair request failed.\n%s\n%s"
-                    % (service_unavailable_message(), reply.errorString())
-                )
-                self._set_service_unavailable()
-                if automatic:
-                    self._check_lifecycle.finish_auto_preparation_failure(
-                        "Automatic Repair request failed."
-                    )
-                return
             status = _http_status(reply)
             if status != 200:
-                self._set_local_validation(
-                    "Repair request failed.\n%s" % _http_error_message(status, _reply_text(reply))
+                message = _operation_error_message(
+                    "Repair request", status, _reply_text(reply), reply.errorString()
                 )
-                self._set_service_unavailable()
+                self._set_local_validation(message)
+                if status is None:
+                    self._set_service_unavailable()
                 if automatic:
                     self._check_lifecycle.finish_auto_preparation_failure(
-                        "Automatic Repair request failed."
+                        "Automatic Repair request failed.\n%s" % message
                     )
                 return
             generated_context = self._check_lifecycle.generated_context
@@ -837,55 +1880,377 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             display = build_generation_display(_json_reply(reply))
             self.patch_output.setPlainText(display.patch_text)
             self._set_local_validation(display.status_text)
+            # A complete-PATCH repair (manual fallback or Intent Repair) has no
+            # trustworthy fragment provenance.  Do not route a later Check
+            # through stale stage ownership metadata.
+            self._staged_generation = None
             self._check_lifecycle.record_repaired_patch(
                 display.patch,
                 semantic_errors=display.semantic_errors,
             )
-            if display.has_semantic_errors:
-                if automatic:
-                    self._check_lifecycle.finish_auto_preparation_failure(
-                        "The repaired PATCH failed local semantic validation; Bridge Check was not run.",
-                        allow_manual_repair=False,
-                    )
-                return
             if automatic:
-                if automatic_source == "bridge_check":
+                if automatic_source == "local_semantic_validation":
+                    self._check_lifecycle.record_auto_semantic_repair_success()
+                elif automatic_source == "bridge_check":
                     self._check_lifecycle.record_auto_bridge_repair_success()
                 else:
                     self._check_lifecycle.record_auto_intent_repair_success()
-            next_validation = True
+            if display.has_semantic_errors:
+                if automatic:
+                    self._check_lifecycle.start_auto_semantic_repair(origin="repaired")
+                    if self._check_lifecycle.can_auto_semantic_repair:
+                        next_validation = "semantic_repair"
+                    else:
+                        self._check_lifecycle.finish_auto_preparation_failure(
+                            self._check_lifecycle.auto_repair_limit_detail(
+                                "local_semantic_validation"
+                            )
+                        )
+                return
+            if automatic:
+                if automatic_source == "local_semantic_validation":
+                    self._check_lifecycle.record_auto_semantic_validation_passed()
+                    next_validation = "bridge_validation"
+                elif automatic_source == "bridge_check":
+                    next_validation = "bridge_check"
+                else:
+                    next_validation = "bridge_validation"
+            else:
+                next_validation = "bridge_validation"
         except (ValueError, json.JSONDecodeError) as error:
-            self._set_local_validation("Could not display the repaired PATCH: %s" % error)
-            self._set_service_unavailable()
+            message = "Repair request failed.\nCould not display the repaired PATCH: %s" % error
+            self._set_local_validation(message)
             if automatic:
                 self._check_lifecycle.finish_auto_preparation_failure(
-                    "Automatic Repair returned an invalid response."
+                    "Automatic Repair returned an invalid response.\n%s" % message
                 )
         finally:
             self._repair_reply = None
             self._check_lifecycle.finish_repair_request()
             self._set_repair_busy(False)
             self._render_check_lifecycle()
-            if next_validation:
-                if automatic and automatic_source == "bridge_check":
-                    QtCore.QTimer.singleShot(
-                        0,
-                        lambda: self._schedule_check(
-                            automatic=True,
-                            proposal_generation=proposal_generation,
-                        ),
-                    )
-                elif automatic and automatic_source == "intent_review":
-                    self._queue_auto_bridge_validation(
-                        origin="intent_repair",
+            if next_validation == "semantic_repair":
+                self._queue_auto_semantic_repair(
+                    origin="repaired",
+                    proposal_generation=proposal_generation,
+                )
+            elif next_validation == "bridge_check":
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._schedule_check(
+                        automatic=True,
                         proposal_generation=proposal_generation,
-                    )
-                else:
-                    self._queue_auto_bridge_validation(
-                        origin="manual_repair",
-                        proposal_generation=proposal_generation,
-                    )
+                    ),
+                )
+            elif next_validation == "bridge_validation":
+                self._queue_auto_bridge_validation(
+                    origin=(
+                        "semantic_repair"
+                        if automatic and automatic_source == "local_semantic_validation"
+                        else "intent_repair"
+                        if automatic and automatic_source == "intent_review"
+                        else "manual_repair"
+                    ),
+                    proposal_generation=proposal_generation,
+                )
             reply.deleteLater()
+
+    def _start_stage_bridge_repair(
+        self,
+        *,
+        stage_id: str,
+        diagnostics: list[Any],
+        proposal_generation: int,
+    ) -> None:
+        """Repair the earliest failing accepted fragment, never the full PATCH."""
+        staged = self._staged_generation
+        if (
+            proposal_generation != self._proposal_generation
+            or staged is None
+            or not staged.complete
+            or self._operation_in_progress()
+            or not self._check_lifecycle.can_auto_stage_bridge_repair
+        ):
+            return
+        try:
+            generated_context = self._check_lifecycle.generated_context
+            original_context = self._check_lifecycle.original_context
+            original_request = self._check_lifecycle.original_request
+            original_requirements = self._check_lifecycle.original_requirements
+            original_hda_environment = self._check_lifecycle.original_hda_environment
+            if (
+                generated_context is None
+                or original_context is None
+                or original_request is None
+                or original_requirements is None
+            ):
+                raise RuntimeError("The staged proposal no longer has complete frozen inputs.")
+            if original_requirements.create_hda and original_hda_environment is None:
+                raise RuntimeError("The Create HDA proposal has no trusted extension metadata.")
+            if not self._guard_generated_context(generated_context):
+                return
+            repair_context = staged.bridge_repair_context(stage_id)
+            affected_type_names = affected_planned_sop_type_names(
+                staged.accepted_operations,
+                (
+                    diagnostic.operation_index
+                    for diagnostic in diagnostics
+                    if diagnostic.operation_index is not None
+                ),
+            )
+            try:
+                installed_capabilities = self._houdini_capability_discovery.discover_many(
+                    affected_type_names
+                )
+            except Exception as error:
+                raise RuntimeError(
+                    "Installed Houdini SOP metadata inspection failed: %s" % error
+                ) from error
+            if affected_type_names and len(installed_capabilities) != len(affected_type_names):
+                raise RuntimeError(
+                    "Installed Houdini metadata could not be collected for every affected SOP type."
+                )
+            staged.record_houdini_capability_grounding(
+                [capability_summary(item) for item in installed_capabilities]
+            )
+            attempt = staged.begin_stage_bridge_repair(stage_id)
+            self._check_lifecycle.begin_auto_stage_bridge_repair(
+                stage_title=repair_context.stage.title,
+                stage_attempt=attempt,
+                stage_limit=MAX_STAGE_BRIDGE_REPAIR_ATTEMPTS,
+            )
+            payload = json.dumps(
+                {
+                    "context": original_context,
+                    "request": original_request,
+                    "requirements": original_requirements.to_dict(),
+                    "hda_environment": (
+                        original_hda_environment.to_dict()
+                        if original_hda_environment is not None
+                        else None
+                    ),
+                    "plan": staged.plan.to_dict(),
+                    "stage": {
+                        "id": repair_context.stage.id,
+                        "title": repair_context.stage.title,
+                        "goal": repair_context.stage.goal,
+                        "role": repair_context.stage.role,
+                    },
+                    "previous_operations": repair_context.previous_operations,
+                    "hda_asset_ref": staged.hda_asset_ref,
+                    "stage_operations": repair_context.stage_operations,
+                    "later_operations": repair_context.later_operations,
+                    "later_stages": [
+                        {
+                            "id": stage.id,
+                            "title": stage.title,
+                            "goal": stage.goal,
+                            "role": stage.role,
+                        }
+                        for stage in repair_context.later_stages
+                    ],
+                    "exported_ids": repair_context.exported_ids,
+                    "later_consumed_refs": repair_context.later_consumed_refs,
+                    **(
+                        {
+                            "houdini_capabilities": {
+                                "node_types": [
+                                    capability.to_dict()
+                                    for capability in installed_capabilities
+                                ]
+                            }
+                        }
+                        if installed_capabilities
+                        else {}
+                    ),
+                    "errors": [
+                        {
+                            "operation_index": diagnostic.operation_index,
+                            "message": diagnostic.message,
+                            **(
+                                {"action": diagnostic.action}
+                                if diagnostic.action is not None
+                                else {}
+                            ),
+                        }
+                        for diagnostic in diagnostics
+                        if diagnostic.operation_index is not None
+                    ],
+                }
+            ).encode("utf-8")
+            proposal_revision = self._check_lifecycle.proposal_revision
+        except (RuntimeError, ValueError) as error:
+            self._check_lifecycle.finish_auto_preparation_failure(
+                "Automatic Stage Bridge Repair could not start: %s" % error
+            )
+            self._render_check_lifecycle()
+            return
+
+        request = QtNetwork.QNetworkRequest(
+            QtCore.QUrl("%s/repair-stage-bridge" % LOCAL_AGENT_URL)
+        )
+        request.setHeader(
+            QtNetwork.QNetworkRequest.KnownHeaders.ContentTypeHeader,
+            "application/json",
+        )
+        reply = self._network_manager.post(request, payload)
+        self._repair_reply = reply
+        self._set_repair_busy(
+            True,
+            "Repairing %s — %d/%d"
+            % (
+                repair_context.stage.title,
+                attempt,
+                MAX_STAGE_BRIDGE_REPAIR_ATTEMPTS,
+            ),
+        )
+        reply.finished.connect(
+            lambda: self._handle_stage_bridge_repair_reply(
+                reply,
+                stage_id=stage_id,
+                stage_title=repair_context.stage.title,
+                diagnostics=diagnostics,
+                proposal_generation=proposal_generation,
+                proposal_revision=proposal_revision,
+            )
+        )
+
+    def _handle_stage_bridge_repair_reply(
+        self,
+        reply: QtNetwork.QNetworkReply,
+        *,
+        stage_id: str,
+        stage_title: str,
+        diagnostics: list[Any],
+        proposal_generation: int,
+        proposal_revision: int,
+    ) -> None:
+        """Install one validated fragment, rebuild PATCH, then re-run Check."""
+        next_action: str | None = None
+        try:
+            staged = self._staged_generation
+            if (
+                proposal_generation != self._proposal_generation
+                or staged is None
+                or not self._check_lifecycle.is_current_proposal(proposal_revision)
+            ):
+                return
+            status = _http_status(reply)
+            if status != 200:
+                message = _operation_error_message(
+                    "Stage Bridge Repair", status, _reply_text(reply), reply.errorString()
+                )
+                self._set_local_validation(message)
+                if status is None:
+                    self._set_service_unavailable()
+                self._check_lifecycle.finish_auto_preparation_failure(
+                    "Automatic Stage Bridge Repair request failed.\n%s" % message
+                )
+                return
+            generated_context = self._check_lifecycle.generated_context
+            if generated_context is None or not self._guard_generated_context(generated_context):
+                return
+            display = build_stage_generation_display(_json_reply(reply))
+            if display.stage_id != stage_id:
+                raise ValueError("Stage Bridge Repair response does not match the selected stage.")
+            replaced = staged.replace_accepted_fragment(
+                stage_id=stage_id,
+                operations=display.operations,
+                semantic_errors=display.semantic_errors,
+            )
+            if not replaced:
+                self._set_local_validation(
+                    "STAGE BRIDGE REPAIR\n%s\n\nLOCAL SEMANTIC VALIDATION\n✗ %s"
+                    % (stage_title, "\n✗ ".join(display.semantic_errors))
+                )
+                if (
+                    staged.can_repair_bridge_stage(stage_id)
+                    and self._check_lifecycle.can_auto_stage_bridge_repair
+                ):
+                    next_action = "retry"
+                else:
+                    self._check_lifecycle.finish_auto_preparation_failure(
+                        'Stage "%s" could not produce a locally valid replacement fragment.'
+                        % stage_title
+                    )
+                return
+
+            assembled_patch = list(staged.accepted_operations)
+            self.patch_output.setPlainText(
+                json.dumps(assembled_patch, indent=2, sort_keys=True, ensure_ascii=False)
+            )
+            self._set_local_validation(
+                "STAGE BRIDGE REPAIR\n✓ %s replaced\n✓ Cumulative Local Semantic Validation passed"
+                % stage_title
+            )
+            self._check_lifecycle.record_repaired_patch(
+                assembled_patch,
+                semantic_errors=[],
+            )
+            self._check_lifecycle.record_auto_stage_bridge_repair_success(stage_title)
+            next_action = "check"
+        except (ValueError, json.JSONDecodeError) as error:
+            message = "Stage Bridge Repair failed.\nCould not display the replacement fragment: %s" % error
+            self._set_local_validation(message)
+            self._check_lifecycle.finish_auto_preparation_failure(message)
+        finally:
+            self._repair_reply = None
+            self._check_lifecycle.finish_repair_request()
+            self._set_repair_busy(False)
+            self._render_check_lifecycle()
+            if next_action == "retry":
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._start_stage_bridge_repair(
+                        stage_id=stage_id,
+                        diagnostics=diagnostics,
+                        proposal_generation=proposal_generation,
+                    ),
+                )
+            elif next_action == "check":
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self._schedule_check(
+                        automatic=True,
+                        proposal_generation=proposal_generation,
+                    ),
+                )
+            reply.deleteLater()
+
+    def _queue_auto_semantic_repair(self, *, origin: str, proposal_generation: int) -> None:
+        """Defer bounded local-semantic repair before any Houdini Bridge Check."""
+        QtCore.QTimer.singleShot(
+            0,
+            lambda: self._start_auto_semantic_repair(
+                origin=origin,
+                proposal_generation=proposal_generation,
+            ),
+        )
+
+    def _start_auto_semantic_repair(self, *, origin: str, proposal_generation: int) -> None:
+        if proposal_generation != self._proposal_generation or self._operation_in_progress():
+            return
+        try:
+            self._check_lifecycle.start_auto_semantic_repair(origin=origin)
+            if not self._check_lifecycle.can_auto_semantic_repair:
+                self._check_lifecycle.finish_auto_preparation_failure(
+                    self._check_lifecycle.auto_repair_limit_detail(
+                        "local_semantic_validation"
+                    )
+                )
+                self._render_check_lifecycle()
+                return
+        except RuntimeError as error:
+            self._set_local_validation(str(error))
+            return
+        self._render_check_lifecycle()
+        QtCore.QTimer.singleShot(
+            0,
+            lambda: self._start_repair(
+                automatic=True,
+                proposal_generation=proposal_generation,
+            ),
+        )
 
     def _queue_auto_bridge_validation(self, *, origin: str, proposal_generation: int) -> None:
         """Defer automatic validation until the current Qt callback has finished."""
@@ -960,11 +2325,25 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 inspect_current_context=self._classic_current_context_inspector(),
                 resolve_node=hou.node,
             )
+            original_requirements = self._check_lifecycle.original_requirements
+            if original_requirements is None:
+                raise RuntimeError("The current proposal has no requirement selections.")
+            original_hda_environment = self._check_lifecycle.original_hda_environment
+            if original_requirements.create_hda and original_hda_environment is None:
+                raise RuntimeError(
+                    "The current Create HDA proposal has no trusted Houdini extension metadata."
+                )
             self._check_lifecycle.begin_review()
             payload = json.dumps(
                 {
                     "context": self._check_lifecycle.original_context,
                     "request": self._check_lifecycle.original_request,
+                    "requirements": original_requirements.to_dict(),
+                    "hda_environment": (
+                        original_hda_environment.to_dict()
+                        if original_hda_environment is not None
+                        else None
+                    ),
                     "patch": self._check_lifecycle.patch,
                     "houdini_check_passed": True,
                 }
@@ -1014,27 +2393,17 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 or not self._check_lifecycle.is_current_proposal(proposal_revision)
             ):
                 return
-            if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
-                self._set_local_validation(
-                    "Intent Review request failed.\n%s\n%s"
-                    % (service_unavailable_message(), reply.errorString())
-                )
-                self._set_service_unavailable()
-                if automatic:
-                    self._check_lifecycle.finish_auto_preparation_failure(
-                        "Automatic Intent Review request failed."
-                    )
-                return
             status = _http_status(reply)
             if status != 200:
-                self._set_local_validation(
-                    "Intent Review request failed.\n%s"
-                    % _http_error_message(status, _reply_text(reply))
+                message = _operation_error_message(
+                    "Intent Review", status, _reply_text(reply), reply.errorString()
                 )
-                self._set_service_unavailable()
+                self._set_local_validation(message)
+                if status is None:
+                    self._set_service_unavailable()
                 if automatic:
                     self._check_lifecycle.finish_auto_preparation_failure(
-                        "Automatic Intent Review request failed."
+                        "Automatic Intent Review request failed.\n%s" % message
                     )
                 return
 
@@ -1058,9 +2427,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                         self._check_lifecycle.auto_repair_limit_detail("intent_review")
                     )
         except (ValueError, json.JSONDecodeError) as error:
-            message = "Could not display the Intent Review: %s" % error
+            message = "Intent Review failed.\nCould not display the Intent Review: %s" % error
             self._set_local_validation(message)
-            self._set_service_unavailable()
             if automatic:
                 self._check_lifecycle.finish_auto_preparation_failure(message)
         finally:
@@ -1134,20 +2502,44 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         repair_source = self._check_lifecycle.repair_source or "none"
         self.diagnostics_summary.setText(
             "Repair source: %s\nAutomatic repairs: %d/%d total; "
-            "Bridge %d/%d for current PATCH; Intent %d/%d for this generation.\n"
+            "Semantic %d/%d; Full PATCH Bridge %d/%d; Stage Bridge %d; Intent %d/%d for this generation.\n"
             "Manual repairs: %d/%d."
             % (
                 repair_source,
                 self._check_lifecycle.auto_repair_operations,
                 MAX_AUTO_REPAIR_OPERATIONS_PER_GENERATION,
+                self._check_lifecycle.auto_semantic_repair_attempts,
+                MAX_AUTO_SEMANTIC_REPAIR_ATTEMPTS,
                 self._check_lifecycle.auto_bridge_repair_attempts,
                 MAX_AUTO_BRIDGE_REPAIR_ATTEMPTS,
+                self._check_lifecycle.auto_stage_bridge_repairs,
                 self._check_lifecycle.auto_intent_repair_attempts,
                 MAX_AUTO_INTENT_REPAIR_ATTEMPTS,
                 self._check_lifecycle.repair_attempts,
                 MAX_MANUAL_REPAIR_ATTEMPTS,
             )
+            + self._staged_generation_diagnostics()
         )
+
+    def _staged_generation_diagnostics(self) -> str:
+        staged = self._staged_generation
+        if staged is None:
+            return ""
+        plan_lines = ["", "Plan:"]
+        plan_lines.extend(
+            "%d. %s%s"
+            % (
+                index + 1,
+                stage.title,
+                " — %s" % stage.role if stage.role != "general" else "",
+            )
+            for index, stage in enumerate(staged.stages)
+        )
+        if staged.hda_asset_ref is not None:
+            plan_lines.append("HDA asset ref: %s" % staged.hda_asset_ref)
+        if staged.events:
+            plan_lines.extend(["", *staged.events])
+        return "\n".join(plan_lines)
 
     def _action_in_progress(self) -> bool:
         return self._operation_in_progress() or self._check_lifecycle.auto_validation_active
@@ -1204,6 +2596,66 @@ def _http_status(reply: QtNetwork.QNetworkReply) -> int | None:
 
 
 def _http_error_message(status: int | None, response_text: str) -> str:
-    detail = response_text.strip() or "No response body."
+    detail = _structured_error_detail(response_text)
     status_text = str(status) if status is not None else "unknown"
     return "Local Agent request failed (HTTP %s): %s" % (status_text, detail)
+
+
+def _operation_error_message(
+    operation: str,
+    status: int | None,
+    response_text: str,
+    transport_detail: str,
+) -> str:
+    """Keep endpoint failures distinct from proof that the service is unreachable."""
+    if status is not None:
+        return "%s failed.\n%s" % (operation, _http_error_message(status, response_text))
+    return "%s failed.\n%s\n%s" % (
+        operation,
+        service_unavailable_message(),
+        transport_detail or "No HTTP response was received.",
+    )
+
+
+def _structured_error_detail(response_text: str) -> str:
+    """Extract the safe server error model rather than rendering raw JSON."""
+    fallback = response_text.strip() or "No response body."
+    try:
+        payload = json.loads(response_text)
+    except (TypeError, json.JSONDecodeError):
+        return fallback
+    if not isinstance(payload, dict):
+        return fallback
+    detail = payload.get("detail")
+    if isinstance(detail, dict):
+        error = detail.get("error")
+        message = detail.get("message")
+        if isinstance(error, str) and isinstance(message, str):
+            return "%s: %s" % (error, message)
+        if isinstance(message, str):
+            return message
+    if isinstance(detail, str):
+        return detail
+    return fallback
+
+
+def _is_invalid_hda_stage_plan_error(response_text: str) -> bool:
+    """Recognize the service's safe bounded-planning lifecycle error."""
+    try:
+        payload = json.loads(response_text)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    return isinstance(detail, dict) and detail.get("error") == "invalid_hda_stage_plan"
+
+
+def _is_output_truncated_error(response_text: str) -> bool:
+    """Recognize only the service's safe length category, never raw model text."""
+    try:
+        payload = json.loads(response_text)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    detail = payload.get("detail")
+    return isinstance(detail, dict) and detail.get("error") == "ollama_output_truncated"

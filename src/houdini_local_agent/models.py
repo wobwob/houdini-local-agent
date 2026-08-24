@@ -1,6 +1,9 @@
+import math
 from typing import Annotated, Any, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .staged_generation import MAX_GENERATION_STAGES, StageRole
 
 # ------------------------------------------------------------------
 # Bridge references
@@ -8,6 +11,32 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class ModelingRequirements(StrictModel):
+    """Explicit, per-proposal modeling preferences sent to the Local Agent."""
+
+    controller_null: bool = False
+    comments: bool = False
+    cleanup: bool = False
+    network_boxes: bool = False
+    object_merges: bool = False
+    create_hda: bool = False
+
+    @model_validator(mode="after")
+    def validate_finished_asset_controller(self) -> "ModelingRequirements":
+        if self.create_hda and self.controller_null:
+            raise ValueError(
+                "Create HDA uses the HDA node as its controller; controller_null must be false."
+            )
+        return self
+
+
+class HdaEnvironment(StrictModel):
+    """Trusted Houdini capability metadata captured by the panel before Generate."""
+
+    default_file_extension: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_]+$")
+
 
 class ExistingNode(StrictModel):
     path: str = Field(
@@ -26,6 +55,19 @@ class CreatedNode(StrictModel):
 
 
 NodeRef = Union[ExistingNode, CreatedNode]
+
+
+class ExistingNetworkBox(StrictModel):
+    name: str = Field(description="Existing Network Box name in the current SOP network.")
+
+
+class CreatedNetworkBox(StrictModel):
+    ref: str = Field(
+        description="Exact symbolic id of a create_network_box operation that appeared earlier in this PATCH."
+    )
+
+
+NetworkBoxRef = Union[ExistingNetworkBox, CreatedNetworkBox]
 
 
 # ------------------------------------------------------------------
@@ -151,6 +193,174 @@ class SetNodeComment(StrictModel):
     )
 
 
+class HdaParameterTemplateBase(StrictModel):
+    """Shared fields accepted by Classic Bridge HDA parameter templates."""
+
+    name: str
+    label: str
+    # Classic Bridge applies defaults when these fields are omitted, but rejects
+    # explicit JSON null.  A non-null annotation rejects LLM-emitted null while
+    # the None default remains omission-only at the serialization boundary.
+    help: str = None
+    hidden: bool = None
+    tags: dict[str, str] = None
+
+
+class HdaFolderParameterTemplate(HdaParameterTemplateBase):
+    type: Literal["folder"]
+    children: list["HdaParameterTemplate"] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def reject_folder_help_text(self) -> "HdaFolderParameterTemplate":
+        if self.help is not None:
+            raise ValueError("Folder HDA parameter templates do not support help text.")
+        return self
+
+
+class HdaFloatParameterTemplate(HdaParameterTemplateBase):
+    type: Literal["float"]
+    components: int = Field(default=1, ge=1)
+    default: float | list[float] = None
+    min: float = None
+    max: float = None
+    min_is_strict: bool = None
+    max_is_strict: bool = None
+
+
+class HdaIntParameterTemplate(HdaParameterTemplateBase):
+    type: Literal["int"]
+    components: int = Field(default=1, ge=1)
+    default: int | list[int] = None
+    min: int = None
+    max: int = None
+    min_is_strict: bool = None
+    max_is_strict: bool = None
+
+
+class HdaToggleParameterTemplate(HdaParameterTemplateBase):
+    type: Literal["toggle"]
+    default: bool = None
+
+
+class HdaStringParameterTemplate(HdaParameterTemplateBase):
+    type: Literal["string"]
+    components: int = Field(default=1, ge=1)
+    default: str | list[str] = None
+
+
+class HdaMenuParameterTemplate(HdaParameterTemplateBase):
+    type: Literal["menu"]
+    items: list[str] = None
+    labels: list[str] = None
+    menu_items: list[str] = None
+    menu_labels: list[str] = None
+    default: int = None
+
+    @model_validator(mode="after")
+    def validate_menu_shape(self) -> "HdaMenuParameterTemplate":
+        has_explicit_items = self.menu_items is not None
+        has_explicit_labels = self.menu_labels is not None
+        if has_explicit_items != has_explicit_labels:
+            raise ValueError("HDA menu templates require both menu_items and menu_labels.")
+        if has_explicit_items:
+            if self.items is not None or self.labels is not None:
+                raise ValueError("HDA menu templates cannot mix explicit and legacy item fields.")
+            return self
+        if not self.items:
+            raise ValueError("HDA menu templates require a non-empty items list.")
+        return self
+
+
+HdaParameterTemplate = Annotated[
+    Union[
+        HdaFolderParameterTemplate,
+        HdaFloatParameterTemplate,
+        HdaIntParameterTemplate,
+        HdaToggleParameterTemplate,
+        HdaStringParameterTemplate,
+        HdaMenuParameterTemplate,
+    ],
+    Field(discriminator="type"),
+]
+HdaFolderParameterTemplate.model_rebuild()
+
+
+class CreateHda(StrictModel):
+    """Exact Classic Bridge HDA conversion action."""
+
+    action: Literal["create_hda"]
+    node: NodeRef
+    type_name: str
+    label: str
+    file_path: str
+    min_inputs: int = 0
+    max_inputs: int = 0
+
+
+class InstallHdaParameterInterface(StrictModel):
+    """Exact Classic Bridge HDA-definition interface action."""
+
+    action: Literal["install_hda_parameter_interface"]
+    node: NodeRef
+    templates: list[HdaParameterTemplate]
+    mode: Literal["replace"] = "replace"
+
+
+class CreateNetworkBox(StrictModel):
+    action: Literal["create_network_box"]
+    id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional symbolic ID for this Network Box. Include it when a later "
+            "PATCH operation will add nodes to this new box."
+        ),
+    )
+    name: Optional[str] = Field(
+        default=None,
+        description="Meaningful Network Box name for the logical module.",
+    )
+    comment: Optional[str] = Field(
+        default=None,
+        description="Optional concise architectural note for the Network Box.",
+    )
+    color: list[float] = Field(
+        default=None,
+        min_length=3,
+        max_length=3,
+        description=(
+            "Normalized RGB color. Omit only to use Classic Bridge's black default; "
+            "generated logical boxes should explicitly use [0.0, 0.0, 0.0]."
+        ),
+    )
+    parent: Optional[NodeRef] = Field(
+        default=None,
+        description="Network container in which to create the box; omit for the current SOP network.",
+    )
+
+    @field_validator("color", mode="before")
+    @classmethod
+    def validate_bridge_rgb_color(cls, color: Any) -> list[float]:
+        """Match Classic Bridge's normalized three-item RGB preflight contract."""
+        if not isinstance(color, (list, tuple)) or len(color) != 3:
+            raise ValueError("color must be a three-item RGB tuple or list.")
+        for component in color:
+            if isinstance(component, bool) or not isinstance(component, (int, float)):
+                raise ValueError("color components must be numeric values from 0.0 to 1.0.")
+            if not math.isfinite(float(component)) or not 0.0 <= float(component) <= 1.0:
+                raise ValueError("color components must be numeric values from 0.0 to 1.0.")
+        return [float(component) for component in color]
+
+
+class AddNodesToNetworkBox(StrictModel):
+    action: Literal["add_nodes_to_network_box"]
+    box: NetworkBoxRef
+    nodes: list[NodeRef] = Field(min_length=1)
+    fit: bool = Field(
+        default=True,
+        description="Fit the Network Box around its affected contents after adding nodes.",
+    )
+
+
 class SetDisplayFlag(StrictModel):
     action: Literal["set_display_flag"]
     node: NodeRef
@@ -173,6 +383,10 @@ Operation = Annotated[
         DisconnectInput,
         SetNodePosition,
         SetNodeComment,
+        CreateHda,
+        InstallHdaParameterInterface,
+        CreateNetworkBox,
+        AddNodesToNetworkBox,
         SetDisplayFlag,
         SetRenderFlag,
     ],
@@ -184,6 +398,113 @@ class AgentResponse(StrictModel):
     message: str
     patch: list[Operation]
     warnings: list[str] = Field(default_factory=list)
+
+
+class GenerationStage(StrictModel):
+    """A concise non-reasoning outline item for one bounded PATCH fragment."""
+
+    id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    goal: str = Field(min_length=1)
+    role: StageRole = "general"
+
+
+class GenerationPlan(StrictModel):
+    """A bounded generation outline; it intentionally contains no PATCH data."""
+
+    summary: str = Field(min_length=1)
+    complexity: Literal["simple", "moderate", "complex"]
+    stages: list[GenerationStage] = Field(min_length=1, max_length=MAX_GENERATION_STAGES)
+
+    @model_validator(mode="after")
+    def validate_unique_stage_ids(self) -> "GenerationPlan":
+        stage_ids = [stage.id for stage in self.stages]
+        if len(stage_ids) != len(set(stage_ids)):
+            raise ValueError("Generation plan stage ids must be unique.")
+        return self
+
+
+class StagePatchResponse(StrictModel):
+    """Only the new operations generated for one plan stage."""
+
+    stage_id: str = Field(min_length=1)
+    message: str
+    operations: list[Operation]
+
+
+class BridgeCheckDiagnostic(StrictModel):
+    """One structured, zero-based Classic Bridge preflight failure."""
+
+    operation_index: int = Field(ge=0)
+    action: str = None
+    message: str = Field(min_length=1)
+
+
+class HoudiniParameterTupleCapability(StrictModel):
+    """Bounded installed metadata for one Houdini parameter tuple."""
+
+    tuple_name: str = Field(min_length=1, max_length=128)
+    label: str = Field(max_length=256)
+    component_names: list[str] = Field(min_length=1, max_length=16)
+    parameter_type: str | None = Field(default=None, max_length=64)
+
+
+class HoudiniNodeTypeCapability(StrictModel):
+    """Exact installed-Houdini SOP type lookup supplied by trusted panel code."""
+
+    requested_type_name: str = Field(min_length=1, max_length=256)
+    actual_type_name: str | None = Field(default=None, max_length=256)
+    exists: bool
+    category: Literal["Sop"] = "Sop"
+    type_label: str | None = Field(default=None, max_length=256)
+    parameter_tuples: list[HoudiniParameterTupleCapability] = Field(
+        default_factory=list, max_length=256
+    )
+
+    @model_validator(mode="after")
+    def validate_lookup_consistency(self) -> "HoudiniNodeTypeCapability":
+        if self.exists and self.actual_type_name is None:
+            raise ValueError("An installed node type requires its actual type name.")
+        if not self.exists and (
+            self.actual_type_name is not None or self.parameter_tuples
+        ):
+            raise ValueError("A missing node type cannot contain installed metadata.")
+        return self
+
+
+class HoudiniCapabilities(StrictModel):
+    """Ephemeral metadata for only the SOP types affected by Bridge errors."""
+
+    node_types: list[HoudiniNodeTypeCapability] = Field(
+        default_factory=list, max_length=8
+    )
+
+
+class StageSplitResponse(StrictModel):
+    """A bounded replacement outline for one output-truncated PATCH stage."""
+
+    parent_stage_id: str = Field(min_length=1)
+    stages: list[GenerationStage] = Field(min_length=2, max_length=MAX_GENERATION_STAGES)
+
+    @model_validator(mode="after")
+    def validate_unique_child_stage_ids(self) -> "StageSplitResponse":
+        stage_ids = [stage.id for stage in self.stages]
+        if len(stage_ids) != len(set(stage_ids)):
+            raise ValueError("Stage split child ids must be unique.")
+        if self.parent_stage_id in stage_ids:
+            raise ValueError("Stage split child ids must not reuse the parent stage id.")
+        return self
+
+
+class FollowupSuggestion(StrictModel):
+    """A user-controlled next-request suggestion after successful execution."""
+
+    title: str = Field(min_length=1, max_length=80)
+    prompt: str = Field(min_length=1, max_length=500)
+
+
+class FollowupResponse(StrictModel):
+    suggestions: list[FollowupSuggestion] = Field(default_factory=list, max_length=3)
 
 
 class ReviewIssue(StrictModel):
@@ -213,55 +534,221 @@ class IntentReviewResponse(StrictModel):
         return self
 
 def validate_local_semantics(result: AgentResponse) -> list[str]:
-    errors: list[str] = []
-    known_ids: set[str] = set()
+    """Validate only PATCH relationships knowable without Houdini.
 
-    def check_ref(ref: NodeRef, operation_index: int):
+    Installed Houdini remains authoritative for operator names, parameter names,
+    and topology.  This deliberately checks only symbolic references and the
+    explicit container/HDA relationships carried by the PATCH itself.
+    """
+    errors: list[str] = []
+    known_ids: dict[str, str] = {}
+    planned_node_types: dict[str, str] = {}
+    planned_node_parents: dict[str, str | None] = {}
+    planned_network_box_parents: dict[str, str | None] = {}
+    converted_hda_assets: dict[str, int] = {}
+
+    def check_node_ref(ref: NodeRef, operation_index: int) -> None:
         if isinstance(ref, CreatedNode):
             if ref.ref not in known_ids:
                 errors.append(
                     f"Operation {operation_index}: "
                     f"unknown or forward ref '{ref.ref}'"
                 )
+            elif known_ids[ref.ref] != "node":
+                errors.append(
+                    f"Operation {operation_index}: ref '{ref.ref}' is not a node"
+                )
+
+    def check_network_box_ref(ref: NetworkBoxRef, operation_index: int) -> None:
+        if isinstance(ref, CreatedNetworkBox):
+            if ref.ref not in known_ids:
+                errors.append(
+                    f"Operation {operation_index}: "
+                    f"unknown or forward ref '{ref.ref}'"
+                )
+            elif known_ids[ref.ref] != "network_box":
+                errors.append(
+                    f"Operation {operation_index}: ref '{ref.ref}' is not a network box"
+                )
+
+    def record_id(identifier: str, kind: str, operation_index: int) -> bool:
+        if identifier in known_ids:
+            errors.append(f"Operation {operation_index}: duplicate id '{identifier}'")
+            return False
+        known_ids[identifier] = kind
+        return True
+
+    def node_parent_id(ref: NodeRef | None) -> str | None:
+        return ref.ref if isinstance(ref, CreatedNode) else None
+
+    def is_inside_asset(node_id: str, asset_id: str) -> bool:
+        """Walk only explicit planned parent refs; never infer HOM hierarchy."""
+        seen: set[str] = set()
+        current = node_id
+        while current not in seen:
+            seen.add(current)
+            parent = planned_node_parents.get(current)
+            if parent == asset_id:
+                return True
+            if parent is None:
+                return False
+            current = parent
+        return False
+
+    def containing_converted_asset(parent_id: str | None) -> str | None:
+        if parent_id is None:
+            return None
+        if parent_id in converted_hda_assets:
+            return parent_id
+        for asset_id in converted_hda_assets:
+            if is_inside_asset(parent_id, asset_id):
+                return asset_id
+        return None
+
+    def report_late_internal_construction(
+        operation_index: int, asset_id: str, detail: str
+    ) -> None:
+        errors.append(
+            "Operation %d: HDA asset '%s' was converted before %s; "
+            "construct and organize its internals before create_hda."
+            % (operation_index, asset_id, detail)
+        )
+
+    def report_if_late_node_parent(operation_index: int, parent_id: str | None, detail: str) -> None:
+        asset_id = containing_converted_asset(parent_id)
+        if asset_id is not None:
+            report_late_internal_construction(operation_index, asset_id, detail)
+
+    def report_if_late_internal_node_ref(
+        operation_index: int, ref: NodeRef, detail: str, *, allow_asset: str | None = None
+    ) -> None:
+        if not isinstance(ref, CreatedNode):
+            return
+        if ref.ref == allow_asset:
+            return
+        asset_id = containing_converted_asset(ref.ref)
+        if asset_id is not None:
+            report_late_internal_construction(operation_index, asset_id, detail)
 
     for index, operation in enumerate(result.patch):
         if isinstance(operation, CreateNode):
-            if operation.id in known_ids:
-                errors.append(
-                    f"Operation {index}: duplicate id '{operation.id}'"
-                )
-
             if operation.parent is not None:
-                check_ref(operation.parent, index)
+                check_node_ref(operation.parent, index)
+            parent_id = node_parent_id(operation.parent)
+            report_if_late_node_parent(index, parent_id, "a child node was created")
+            if record_id(operation.id, "node", index):
+                planned_node_types[operation.id] = operation.node_type_name
+                planned_node_parents[operation.id] = parent_id
 
-            known_ids.add(operation.id)
+        elif isinstance(operation, CreateNetworkBox):
+            if operation.parent is not None:
+                check_node_ref(operation.parent, index)
+            parent_id = node_parent_id(operation.parent)
+            report_if_late_node_parent(index, parent_id, "organizational content was created")
+            if operation.id is not None and record_id(operation.id, "network_box", index):
+                planned_network_box_parents[operation.id] = parent_id
+
+        elif isinstance(operation, AddNodesToNetworkBox):
+            check_network_box_ref(operation.box, index)
+            box_parent = (
+                planned_network_box_parents.get(operation.box.ref)
+                if isinstance(operation.box, CreatedNetworkBox)
+                else None
+            )
+            if isinstance(operation.box, CreatedNetworkBox):
+                report_if_late_node_parent(index, box_parent, "Network Box contents were modified")
+            for node in operation.nodes:
+                check_node_ref(node, index)
+                if isinstance(node, CreatedNode):
+                    node_parent = planned_node_parents.get(node.ref)
+                    if (
+                        isinstance(operation.box, CreatedNetworkBox)
+                        and operation.box.ref in planned_network_box_parents
+                        and node.ref in planned_node_parents
+                        and node_parent != box_parent
+                    ):
+                        errors.append(
+                            "Operation %d: node '%s' belongs to container %r, "
+                            "not Network Box '%s' container %r."
+                            % (
+                                index,
+                                node.ref,
+                                node_parent,
+                                operation.box.ref,
+                                box_parent,
+                            )
+                        )
+                    report_if_late_internal_node_ref(
+                        index, node, "Network Box contents were modified"
+                    )
 
         elif isinstance(operation, SetParameter):
-            check_ref(operation.node, index)
+            check_node_ref(operation.node, index)
+            report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
 
         elif isinstance(operation, SetExpression):
-            check_ref(operation.node, index)
+            check_node_ref(operation.node, index)
+            report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
 
         elif isinstance(operation, ConnectNodes):
-            check_ref(operation.source, index)
-            check_ref(operation.target, index)
+            check_node_ref(operation.source, index)
+            check_node_ref(operation.target, index)
+            report_if_late_internal_node_ref(index, operation.source, "internal wiring was modified")
+            report_if_late_internal_node_ref(index, operation.target, "internal wiring was modified")
 
         elif isinstance(operation, DisconnectInput):
-            check_ref(operation.target, index)
+            check_node_ref(operation.target, index)
+            report_if_late_internal_node_ref(index, operation.target, "internal wiring was modified")
 
         elif isinstance(operation, DeleteNode):
-            check_ref(operation.node, index)
+            check_node_ref(operation.node, index)
+            report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
 
         elif isinstance(operation, SetNodePosition):
-            check_ref(operation.node, index)
+            check_node_ref(operation.node, index)
+            report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
 
         elif isinstance(operation, SetNodeComment):
-            check_ref(operation.node, index)
+            check_node_ref(operation.node, index)
+            report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
+
+        elif isinstance(operation, CreateHda):
+            check_node_ref(operation.node, index)
+            if isinstance(operation.node, CreatedNode):
+                node_type = planned_node_types.get(operation.node.ref)
+                if node_type is not None and node_type != "subnet":
+                    errors.append(
+                        "Operation %d: create_hda target '%s' must be a planned subnet node, not '%s'."
+                        % (index, operation.node.ref, node_type)
+                    )
+                if known_ids.get(operation.node.ref) == "node":
+                    converted_hda_assets[operation.node.ref] = index
+
+        elif isinstance(operation, InstallHdaParameterInterface):
+            check_node_ref(operation.node, index)
+            if (
+                isinstance(operation.node, CreatedNode)
+                and known_ids.get(operation.node.ref) == "node"
+            ):
+                if operation.node.ref not in converted_hda_assets:
+                    errors.append(
+                        "Operation %d: install_hda_parameter_interface for generated asset '%s' "
+                        "must follow create_hda on that same asset."
+                        % (index, operation.node.ref)
+                    )
+                report_if_late_internal_node_ref(
+                    index,
+                    operation.node,
+                    "an internal node was modified",
+                    allow_asset=operation.node.ref,
+                )
 
         elif isinstance(operation, SetDisplayFlag):
-            check_ref(operation.node, index)
+            check_node_ref(operation.node, index)
+            report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
 
         elif isinstance(operation, SetRenderFlag):
-            check_ref(operation.node, index)
+            check_node_ref(operation.node, index)
+            report_if_late_internal_node_ref(index, operation.node, "an internal node was modified")
 
     return errors

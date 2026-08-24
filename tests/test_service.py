@@ -8,6 +8,7 @@ from houdini_local_agent.prompts import (
     INTENT_REPAIR_SYSTEM_PROMPT,
     REVIEW_SYSTEM_PROMPT,
     REPAIR_SYSTEM_PROMPT,
+    SEMANTIC_REPAIR_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
 )
 from houdini_local_agent.service import (
@@ -75,6 +76,56 @@ class RepairServiceTests(unittest.TestCase):
         self.assertIn('"path": "SCALE_BODY"', arguments["user_prompt"])
         self.assertIn(check_error, arguments["user_prompt"])
         self.assertEqual(request.feedback.source, "bridge_check")
+
+    def test_semantic_repair_sends_frozen_proposal_and_all_local_errors_to_qwen(self):
+        patch_to_repair = [
+            {"action": "create_network_box", "id": "asset_box", "name": "ASSET"},
+            {
+                "action": "create_hda",
+                "node": {"ref": "asset_box"},
+                "type_name": "asset::1.0",
+                "label": "Asset",
+                "file_path": "$HIP/hdas/asset.hdanc",
+                "min_inputs": 0,
+                "max_inputs": 1,
+            },
+        ]
+        local_errors = [
+            "Operation 1: ref 'asset_box' is not a node",
+            "Operation 2: unknown or forward ref 'asset'",
+        ]
+        repaired_result = AgentResponse.model_validate(
+            {
+                "message": "Replaced the box target with a subnet target.",
+                "patch": [
+                    {
+                        "action": "create_node",
+                        "id": "asset",
+                        "node_type_name": "subnet",
+                        "name": "ASSET",
+                    }
+                ],
+            }
+        )
+        request = RepairRequest(
+            context="Empty SOP network",
+            request="Create an Asset HDA.",
+            patch=patch_to_repair,
+            feedback={"source": "local_semantic_validation", "errors": local_errors},
+        )
+
+        with patch("houdini_local_agent.service.generate_patch", return_value=repaired_result) as mocked:
+            response = repair(request)
+
+        self.assertEqual(response.result, repaired_result)
+        self.assertEqual(request.feedback.source, "local_semantic_validation")
+        arguments = mocked.call_args.kwargs
+        self.assertEqual(arguments["system_prompt"], SEMANTIC_REPAIR_SYSTEM_PROMPT)
+        self.assertIn("Empty SOP network", arguments["user_prompt"])
+        self.assertIn("Create an Asset HDA.", arguments["user_prompt"])
+        self.assertIn('"asset_box"', arguments["user_prompt"])
+        for error in local_errors:
+            self.assertIn(error, arguments["user_prompt"])
 
     def test_generate_endpoint_retains_structured_patch_behavior(self):
         generated_result = AgentResponse.model_validate(

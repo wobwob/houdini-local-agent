@@ -141,7 +141,11 @@ class ServiceManagerSafetyTests(unittest.TestCase):
     def test_manager_prevents_duplicate_starts_and_targets_stop_only_at_the_owned_process(self):
         source = MANAGER_PATH.read_text(encoding="utf-8")
 
-        self.assertIn('if self._status.state in {"ready", "starting", "stopping", "conflict"}:', source)
+        self.assertIn('if self._status.state in {"ready", "starting", "stopping"}:', source)
+        self.assertIn("self._start_after_health_check = True", source)
+        self.assertIn("self.refresh_health()", source)
+        self.assertIn("def _launch_service", source)
+        self.assertIn("if start_after_health_check:", source)
         self.assertIn("self._process.state() != QtCore.QProcess.ProcessState.NotRunning", source)
         self.assertIn("self._owns_process = False", source)
         self.assertEqual(source.count("self._owns_process = True"), 1)
@@ -160,6 +164,27 @@ class ServiceManagerSafetyTests(unittest.TestCase):
         self.assertIn('"NormalExit"', source)
         self.assertIn("get_local_agent_service_manager", source)
 
+    def test_application_shutdown_targets_only_the_retained_owned_process_once(self):
+        source = MANAGER_PATH.read_text(encoding="utf-8")
+
+        self.assertIn("QtCore.QCoreApplication.instance()", source)
+        self.assertEqual(source.count("application.aboutToQuit.connect"), 1)
+        self.assertIn("if self._shutdown_hook_connected:", source)
+        self.assertIn("def _shutdown_owned_process", source)
+        self.assertIn("if self._shutdown_cleanup_started:", source)
+        self.assertIn("not self._owns_process", source)
+        self.assertIn("APPLICATION_SHUTDOWN_TERMINATE_WAIT_MS = 350", source)
+        self.assertIn("APPLICATION_SHUTDOWN_KILL_WAIT_MS = 150", source)
+        self.assertIn("process.terminate()", source)
+        self.assertIn("process.waitForFinished(APPLICATION_SHUTDOWN_TERMINATE_WAIT_MS)", source)
+        self.assertIn("process.kill()", source)
+        self.assertIn("process.waitForFinished(APPLICATION_SHUTDOWN_KILL_WAIT_MS)", source)
+        self.assertIn("_service_manager._connect_application_shutdown_hook()", source)
+        self.assertNotIn("atexit", source)
+        self.assertNotIn("fuser", source)
+        self.assertNotIn("pkill", source)
+        self.assertNotIn("lsof", source)
+
     def test_panel_exposes_start_only_for_unavailable_service_and_keeps_workflow_explicit(self):
         panel_source = PANEL_PATH.read_text(encoding="utf-8")
         service_source = SERVICE_PATH.read_text(encoding="utf-8")
@@ -175,6 +200,8 @@ class ServiceManagerSafetyTests(unittest.TestCase):
         self.assertIn("self._service_manager.start_service()", panel_source)
         self.assertIn("self._service_manager.stop_service()", panel_source)
         self.assertIn("status.state == \"ready\" and status.owned_by_session", panel_source)
+        self.assertIn('" (external)"', panel_source)
+        self.assertIn('" (external)"', MANAGER_PATH.read_text(encoding="utf-8"))
         self.assertIn("self.execute_button.clicked.connect(self._schedule_execute)", panel_source)
         self.assertIn("run_manual_execute(", panel_source)
         self.assertNotIn("QProcess", service_source)

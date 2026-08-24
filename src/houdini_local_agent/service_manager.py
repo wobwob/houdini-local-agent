@@ -21,6 +21,8 @@ LOCAL_AGENT_HEALTH_URL = "http://127.0.0.1:8765/health"
 STARTUP_POLL_INTERVAL_MS = 350
 STARTUP_TIMEOUT_MS = 10_000
 STOP_GRACE_PERIOD_MS = 2_000
+APPLICATION_SHUTDOWN_TERMINATE_WAIT_MS = 350
+APPLICATION_SHUTDOWN_KILL_WAIT_MS = 150
 MAX_CAPTURED_STDERR_CHARACTERS = 8_000
 ServiceState = Literal[
     "unknown", "unavailable", "conflict", "starting", "stopping", "stopped", "ready"
@@ -47,8 +49,11 @@ class LocalAgentServiceManager(QtCore.QObject):
         super().__init__()
         self._network_manager = QtNetwork.QNetworkAccessManager(self)
         self._health_reply: QtNetwork.QNetworkReply | None = None
+        self._start_after_health_check = False
         self._process: QtCore.QProcess | None = None
         self._owns_process = False
+        self._shutdown_hook_connected = False
+        self._shutdown_cleanup_started = False
         self._launch_spec: LocalAgentLaunchSpec | None = None
         self._stderr = ""
         self._startup_poll_timer = QtCore.QTimer(self)
@@ -67,6 +72,7 @@ class LocalAgentServiceManager(QtCore.QObject):
             model=None,
             owned_by_session=False,
         )
+        self._connect_application_shutdown_hook()
 
     @property
     def status(self) -> ServiceStatus:
@@ -82,9 +88,55 @@ class LocalAgentServiceManager(QtCore.QObject):
         reply.finished.connect(lambda: self._handle_health_reply(reply))
 
     def start_service(self) -> bool:
-        """Explicitly start the only allowed Local Agent development process."""
-        if self._status.state in {"ready", "starting", "stopping", "conflict"}:
+        """Recognize a healthy service before launching this session's process."""
+        if self._status.state in {"ready", "starting", "stopping"}:
             return False
+        self._start_after_health_check = True
+        self._publish(
+            state="starting",
+            message="Checking Local Agent…",
+            diagnostics=(
+                "Endpoint: 127.0.0.1:8765\n"
+                "Checking GET /health before starting a Local Agent process."
+            ),
+            model=None,
+        )
+        self.refresh_health()
+        return True
+
+    def _connect_application_shutdown_hook(self) -> None:
+        """Install one session hook; opening another panel reuses this manager."""
+        if self._shutdown_hook_connected:
+            return
+        application = QtCore.QCoreApplication.instance()
+        if application is None:
+            return
+        application.aboutToQuit.connect(self._shutdown_owned_process)
+        self._shutdown_hook_connected = True
+
+    def _shutdown_owned_process(self) -> None:
+        """Bounded Houdini-exit cleanup for this manager's retained child only."""
+        if self._shutdown_cleanup_started:
+            return
+        self._shutdown_cleanup_started = True
+        process = self._process
+        if (
+            not self._owns_process
+            or process is None
+            or process.state() == QtCore.QProcess.ProcessState.NotRunning
+        ):
+            return
+        self._cancel_pending_health_check()
+        self._stop_startup_timers()
+        self._stop_kill_timer.stop()
+        process.terminate()
+        if not process.waitForFinished(APPLICATION_SHUTDOWN_TERMINATE_WAIT_MS):
+            process.kill()
+            process.waitForFinished(APPLICATION_SHUTDOWN_KILL_WAIT_MS)
+        self._release_owned_process(process)
+
+    def _launch_service(self) -> bool:
+        """Launch only after GET /health established that no healthy service exists."""
         if (
             self._process is not None
             and self._process.state() != QtCore.QProcess.ProcessState.NotRunning
@@ -178,10 +230,25 @@ class LocalAgentServiceManager(QtCore.QObject):
         if self._health_reply is not reply:
             reply.deleteLater()
             return
+        start_after_health_check = self._start_after_health_check
+        self._start_after_health_check = False
         try:
             model = _health_model(reply)
         except (ValueError, json.JSONDecodeError) as error:
-            if self._status.state == "conflict":
+            if start_after_health_check:
+                if (
+                    self._process is not None
+                    and self._process.state() != QtCore.QProcess.ProcessState.NotRunning
+                ):
+                    self._publish_unavailable(
+                        message="Local Agent unavailable",
+                        diagnostics=self._owned_diagnostics(
+                            "Start Service health verification failed: %s" % error
+                        ),
+                    )
+                else:
+                    self._launch_service()
+            elif self._status.state == "conflict":
                 self._publish_unavailable(
                     message="Local Agent unavailable",
                     diagnostics="Fresh health check failed: %s" % error,
@@ -200,6 +267,14 @@ class LocalAgentServiceManager(QtCore.QObject):
         if self._status.state == "stopping":
             return
         self._stop_startup_timers()
+        if (
+            self._owns_process
+            and self._process is not None
+            and self._process.state() == QtCore.QProcess.ProcessState.NotRunning
+        ):
+            # A queued finished signal may trail a fresh external health reply.
+            # Do not misclassify that external responder as a process we own.
+            self._release_owned_process(self._process)
         if self._owns_process:
             diagnostics = self._owned_diagnostics("State: ready\nGET /health verified readiness.")
         else:
@@ -210,7 +285,8 @@ class LocalAgentServiceManager(QtCore.QObject):
             )
         self._publish(
             state="ready",
-            message="Local Agent ready — %s" % model,
+            message="Local Agent ready — %s%s"
+            % (model, "" if self._owns_process else " (external)"),
             diagnostics=diagnostics,
             model=model,
         )
@@ -243,6 +319,9 @@ class LocalAgentServiceManager(QtCore.QObject):
         exit_status: QtCore.QProcess.ExitStatus,
     ) -> None:
         if process is not self._process:
+            return
+        if self._shutdown_cleanup_started:
+            self._release_owned_process(process)
             return
         self._capture_standard_error(process)
         exit_details = _exit_details(exit_code, exit_status, self._stderr)
@@ -330,6 +409,7 @@ class LocalAgentServiceManager(QtCore.QObject):
         self._startup_timeout_timer.stop()
 
     def _cancel_pending_health_check(self) -> None:
+        self._start_after_health_check = False
         reply = self._health_reply
         self._health_reply = None
         if reply is not None:
@@ -411,4 +491,6 @@ def get_local_agent_service_manager() -> LocalAgentServiceManager:
     global _service_manager
     if _service_manager is None:
         _service_manager = LocalAgentServiceManager()
+    else:
+        _service_manager._connect_application_shutdown_hook()
     return _service_manager
