@@ -15,6 +15,7 @@ from .models import (
     IntentReviewResponse,
     ModelingRequirements,
     Operation,
+    ProposalScope,
     StageSplitResponse,
     StagePatchResponse,
     validate_local_semantics,
@@ -33,6 +34,7 @@ from .ollama import (
     STAGE_SPLIT_OUTPUT_TOKEN_LIMIT,
     generate_patch,
     generate_structured_response,
+    list_installed_models,
 )
 from .prompts import (
     FOLLOWUP_SYSTEM_PROMPT,
@@ -84,6 +86,7 @@ class GenerateRequest(BaseModel):
     request: str
     requirements: ModelingRequirements = Field(default_factory=ModelingRequirements)
     hda_environment: HdaEnvironment | None = None
+    proposal_scope: ProposalScope | None = None
 
     model: str = DEFAULT_MODEL
 
@@ -104,6 +107,13 @@ class GenerateResponse(BaseModel):
     result: AgentResponse
     semantic_errors: list[str] = Field(default_factory=list)
     bridge_repair_output_retry: BridgeRepairOutputRetry | None = None
+
+
+class LocalModelsResponse(BaseModel):
+    """Only locally installed Ollama names, for the panel's non-editable selector."""
+
+    models: list[str] = Field(default_factory=list, max_length=64)
+    default_model: str
 
 
 class PlanRequest(BaseModel):
@@ -243,6 +253,7 @@ class RepairRequest(BaseModel):
     request: str
     requirements: ModelingRequirements = Field(default_factory=ModelingRequirements)
     hda_environment: HdaEnvironment | None = None
+    proposal_scope: ProposalScope | None = None
     houdini_capabilities: HoudiniCapabilities | None = None
     patch: list[dict[str, Any]]
     feedback: RepairFeedback
@@ -273,6 +284,7 @@ class ReviewRequest(BaseModel):
     request: str
     requirements: ModelingRequirements = Field(default_factory=ModelingRequirements)
     hda_environment: HdaEnvironment | None = None
+    proposal_scope: ProposalScope | None = None
     patch: list[dict[str, Any]]
     houdini_check_passed: Literal[True]
     model: str = DEFAULT_MODEL
@@ -295,6 +307,18 @@ def health():
     }
 
 
+@app.get("/models", response_model=LocalModelsResponse)
+def local_models():
+    """Expose the bounded local Ollama inventory; never pull or browse models."""
+    return _run_endpoint(
+        "models",
+        lambda: LocalModelsResponse(
+            models=list_installed_models(),
+            default_model=DEFAULT_MODEL,
+        ),
+    )
+
+
 @app.post("/generate", response_model=GenerateResponse, response_model_exclude_none=True)
 def generate(body: GenerateRequest):
     return _run_endpoint(
@@ -306,8 +330,10 @@ def generate(body: GenerateRequest):
                 request=body.request,
                 requirements=body.requirements,
                 hda_environment=body.hda_environment,
+                proposal_scope=body.proposal_scope,
             ),
             model=body.model,
+            proposal_scope=body.proposal_scope,
         ),
     )
 
@@ -473,11 +499,13 @@ def repair(body: RepairRequest):
             hda_environment=body.hda_environment,
             patch=body.patch,
             errors=body.feedback.errors,
+            proposal_scope=body.proposal_scope,
         )
         request_response = lambda: _request_local_agent(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             model=body.model,
+            proposal_scope=body.proposal_scope,
         )
     elif isinstance(body.feedback, BridgeCheckRepairFeedback):
         system_prompt = REPAIR_SYSTEM_PROMPT
@@ -489,11 +517,13 @@ def repair(body: RepairRequest):
             patch=body.patch,
             check_error=body.feedback.check_error,
             houdini_capabilities=body.houdini_capabilities,
+            proposal_scope=body.proposal_scope,
         )
         request_response = lambda: _request_direct_bridge_repair(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             model=body.model,
+            proposal_scope=body.proposal_scope,
         )
     else:
         system_prompt = INTENT_REPAIR_SYSTEM_PROMPT
@@ -504,11 +534,13 @@ def repair(body: RepairRequest):
             hda_environment=body.hda_environment,
             patch=body.patch,
             intent_review=body.feedback.intent_review,
+            proposal_scope=body.proposal_scope,
         )
         request_response = lambda: _request_local_agent(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             model=body.model,
+            proposal_scope=body.proposal_scope,
         )
     return _run_endpoint(
         "repair",
@@ -530,6 +562,7 @@ def review(body: ReviewRequest):
                     requirements=body.requirements,
                     hda_environment=body.hda_environment,
                     patch=body.patch,
+                    proposal_scope=body.proposal_scope,
                 ),
                 response_model=IntentReviewResponse,
                 model=body.model,
@@ -540,7 +573,13 @@ def review(body: ReviewRequest):
     )
 
 
-def _request_local_agent(*, system_prompt: str, user_prompt: str, model: str) -> GenerateResponse:
+def _request_local_agent(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    proposal_scope: ProposalScope | None = None,
+) -> GenerateResponse:
     result = generate_patch(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
@@ -548,12 +587,16 @@ def _request_local_agent(*, system_prompt: str, user_prompt: str, model: str) ->
     )
     return GenerateResponse(
         result=result,
-        semantic_errors=validate_local_semantics(result),
+        semantic_errors=validate_local_semantics(result, proposal_scope=proposal_scope),
     )
 
 
 def _request_direct_bridge_repair(
-    *, system_prompt: str, user_prompt: str, model: str
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    proposal_scope: ProposalScope | None = None,
 ) -> GenerateResponse:
     """Return one full direct Bridge Repair, retrying only a confirmed length stop."""
     retry_used = False
@@ -591,7 +634,7 @@ def _request_direct_bridge_repair(
             ) from second_error
     return GenerateResponse(
         result=result,
-        semantic_errors=validate_local_semantics(result),
+        semantic_errors=validate_local_semantics(result, proposal_scope=proposal_scope),
         bridge_repair_output_retry=(
             BridgeRepairOutputRetry(
                 normal_output_token_limit=DIRECT_BRIDGE_REPAIR_OUTPUT_TOKEN_LIMIT,

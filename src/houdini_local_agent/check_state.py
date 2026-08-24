@@ -55,7 +55,9 @@ class CheckLifecycle:
     generated_context: GeneratedPatchContext | None = None
     original_context: str | None = None
     original_context_mode: str | None = None
+    original_proposal_scope: dict[str, str] | None = None
     original_request: str | None = None
+    original_model: str | None = None
     original_requirements: RequirementSelection | None = None
     original_hda_environment: HdaEnvironment | None = None
     latest_check_error: str | None = None
@@ -252,7 +254,9 @@ class CheckLifecycle:
         self.generated_context = None
         self.original_context = None
         self.original_context_mode = None
+        self.original_proposal_scope = None
         self.original_request = None
+        self.original_model = None
         self.original_requirements = None
         self.original_hda_environment = None
         self.latest_check_error = None
@@ -298,7 +302,9 @@ class CheckLifecycle:
         *,
         original_context: str,
         original_context_mode: str | None = None,
+        original_proposal_scope: Mapping[str, str] | None = None,
         original_request: str,
+        original_model: str | None = None,
         original_requirements: Mapping[str, bool] | RequirementSelection | None = None,
         original_hda_environment: Mapping[str, str] | HdaEnvironment | None = None,
         semantic_errors: list[str] | None = None,
@@ -308,7 +314,11 @@ class CheckLifecycle:
         self.generated_context = generated_context
         self.original_context = original_context
         self.original_context_mode = original_context_mode
+        self.original_proposal_scope = (
+            dict(original_proposal_scope) if original_proposal_scope is not None else None
+        )
         self.original_request = original_request
+        self.original_model = original_model
         self.original_requirements = RequirementSelection.from_mapping(original_requirements)
         self.original_hda_environment = HdaEnvironment.from_mapping(original_hda_environment)
         if self.original_requirements.create_hda and self.original_hda_environment is None:

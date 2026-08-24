@@ -1,7 +1,7 @@
 # Houdini Local Agent
 
 Houdini Local Agent is a Houdini Python Panel for proposing ordinary SOP-network
-changes with a local Qwen model. It produces a structured Classic Houdini Chat
+changes with a local Ollama model. It produces a structured Classic Houdini Chat
 Bridge PATCH, validates it, and leaves scene mutation to an explicit user
 action. The separate Classic Bridge remains the sole component that can mutate
 a Houdini scene.
@@ -32,7 +32,7 @@ avoid a risky deletion of shared infrastructure.
 ## Install and service lifecycle
 
 The development checkout expects `.venv` and a local Ollama installation with
-`qwen3.5:9b` available. Register the Houdini package, then restart Houdini:
+at least one model installed separately. Register the Houdini package, then restart Houdini:
 
 ```bash
 .venv/bin/python scripts/install_dev.py --prefs-dir "$HOUDINI_USER_PREF_DIR"
@@ -56,6 +56,16 @@ The Local Agent service uses `127.0.0.1:8765`; Ollama uses
 specific local-model failures such as timeouts, HTTP errors, invalid structured
 output, and truncated output. A failed proposal request does not by itself mean
 the Uvicorn service is unhealthy.
+
+## Local model selection
+
+When the Local Agent becomes healthy, **Model** lists only names returned by
+the local Ollama `/api/tags` endpoint. The selector is non-editable and is not
+a model installer: the Local Agent never downloads models, browses a catalog,
+or uses cloud providers. Its selection is saved with QSettings. Generate
+freezes that model into the proposal; later Repair and Intent Review calls stay
+pinned to it even if the selector changes. The new selection applies to the
+next Generate only.
 
 ## Context and requirements
 

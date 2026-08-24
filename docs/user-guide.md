@@ -8,15 +8,20 @@
    enables Ollama/system-service autostart. **Stop Service** stops only a
    service owned by this Houdini session. External services are labelled
    **(external)** and are never stopped by the panel.
-3. Choose a context mode. **Current Network** is for an entire SOP container,
+3. Choose a local **Model**. The non-editable dropdown lists models already
+   installed in local Ollama; it does not download models or use cloud models.
+   The selection is saved. Changing it affects the next Generate only: repairs
+   and reviews for an existing proposal remain pinned to the model that
+   generated it.
+4. Choose a context mode. **Current Network** is for an entire SOP container,
    including an empty network and from-scratch generation. **Selected +
    Upstream** is for focused edits and requires a selected SOP node.
-4. Optionally select applicable Requirements, then write the request.
-5. Press **Generate**. The panel asks the local model for one complete,
+5. Optionally select applicable Requirements, then write the request.
+6. Press **Generate**. The panel asks the local model for one complete,
    bounded PATCH and automatically runs Local Semantic Validation, Classic
    Bridge Check, bounded Bridge Repair when needed, Intent Review, and bounded
    Intent Repair when needed.
-6. When Status says **Ready**, inspect the Proposal if desired and press
+7. When Status says **Ready**, inspect the Proposal if desired and press
    **Execute**. Execute is manual, performs a fresh final Bridge dry-run, then
    asks Classic Bridge to apply the exact PATCH once.
 

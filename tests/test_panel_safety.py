@@ -92,6 +92,11 @@ class PanelSafetyTests(unittest.TestCase):
         self.assertIn("affected_planned_sop_type_names", repair_flow)
         self.assertIn("_affected_existing_sop_type_names", repair_flow)
         self.assertIn('"houdini_capabilities"', repair_flow)
+        self.assertIn('if repair_feedback.source == "bridge_check":', repair_flow)
+        self.assertLess(
+            repair_flow.index('if repair_feedback.source == "bridge_check":'),
+            repair_flow.index("affected_planned_sop_type_names"),
+        )
         self.assertNotIn("_start_stage_bridge_repair(", repair_flow)
 
     def test_normal_ui_uses_collapsed_diagnostics_for_manual_controls(self):

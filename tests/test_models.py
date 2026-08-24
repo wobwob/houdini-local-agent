@@ -5,12 +5,70 @@ from pydantic import ValidationError
 from houdini_local_agent.models import (
     AgentResponse,
     IntentReviewResponse,
+    ProposalScope,
     validate_local_semantics,
 )
 from houdini_local_agent.service import _operations_to_json
 
 
 class ModelValidationTests(unittest.TestCase):
+    CURRENT_SOP_SCOPE = ProposalScope(
+        context_mode="current_network",
+        root_path="/obj/geo1",
+        root_category="Sop",
+    )
+
+    @staticmethod
+    def _controller_expression_result(
+        *,
+        controller_name: str | None,
+        expression_target: str,
+        channel_function: str = "ch",
+        install_before_expression: bool = True,
+        connect_controller: bool = False,
+    ) -> AgentResponse:
+        controller = {
+            "action": "create_node",
+            "id": "controller",
+            "node_type_name": "null",
+        }
+        if controller_name is not None:
+            controller["name"] = controller_name
+        install_controls = {
+            "action": "install_node_parameter_interface",
+            "node": {"ref": "controller"},
+            "templates": [
+                {"type": "float", "name": "width", "label": "Width", "default": 1.0}
+            ],
+        }
+        patch = [controller]
+        if install_before_expression:
+            patch.append(install_controls)
+        patch.extend(
+            [
+                {"action": "create_node", "id": "box", "node_type_name": "box"},
+                {
+                    "action": "set_expression",
+                    "node": {"ref": "box"},
+                    "parameter": "sizex",
+                    "expression": '%s("../%s/width")'
+                    % (channel_function, expression_target),
+                },
+            ]
+        )
+        if not install_before_expression:
+            patch.append(install_controls)
+        if connect_controller:
+            patch.append(
+                {
+                    "action": "connect_nodes",
+                    "source": {"ref": "controller"},
+                    "target": {"ref": "box"},
+                    "replace_existing": False,
+                }
+            )
+        return AgentResponse.model_validate({"message": "Build a controlled box.", "patch": patch})
+
     def test_patch_models_forbid_unknown_fields(self):
         with self.assertRaises(ValidationError):
             AgentResponse.model_validate(
@@ -49,6 +107,151 @@ class ModelValidationTests(unittest.TestCase):
         )
 
         self.assertEqual(validate_local_semantics(result), [])
+
+    def test_current_network_sop_scope_allows_direct_sop_box_creation(self):
+        result = AgentResponse.model_validate(
+            {
+                "message": "Create the requested cube.",
+                "patch": [
+                    {"action": "create_node", "id": "cube", "node_type_name": "box"}
+                ],
+            }
+        )
+
+        self.assertEqual(
+            validate_local_semantics(result, proposal_scope=self.CURRENT_SOP_SCOPE), []
+        )
+
+    def test_current_network_sop_scope_rejects_object_geometry_container(self):
+        result = AgentResponse.model_validate(
+            {
+                "message": "Create geometry.",
+                "patch": [
+                    {"action": "create_node", "id": "geo", "node_type_name": "geo"}
+                ],
+            }
+        )
+
+        errors = validate_local_semantics(result, proposal_scope=self.CURRENT_SOP_SCOPE)
+
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Object-category container 'geo'", errors[0])
+        self.assertIn("/obj/geo1", errors[0])
+
+    def test_current_network_sop_scope_rejects_parent_path_that_escapes_root(self):
+        for parent_path in ("/obj/other_geometry", "../sibling_sop"):
+            result = AgentResponse.model_validate(
+                {
+                    "message": "Create the requested cube.",
+                    "patch": [
+                        {
+                            "action": "create_node",
+                            "id": "cube",
+                            "node_type_name": "box",
+                            "parent": {"path": parent_path},
+                        }
+                    ],
+                }
+            )
+
+            errors = validate_local_semantics(result, proposal_scope=self.CURRENT_SOP_SCOPE)
+
+            self.assertEqual(len(errors), 1)
+            self.assertIn("resolves outside frozen Current Network SOP scope", errors[0])
+            self.assertIn(repr(parent_path), errors[0])
+
+    def test_current_network_sop_scope_accepts_relative_parent_below_root(self):
+        result = AgentResponse.model_validate(
+            {
+                "message": "Create a box in the existing subnet.",
+                "patch": [
+                    {
+                        "action": "create_node",
+                        "id": "cube",
+                        "node_type_name": "box",
+                        "parent": {"path": "existing_subnet"},
+                    }
+                ],
+            }
+        )
+
+        self.assertEqual(
+            validate_local_semantics(result, proposal_scope=self.CURRENT_SOP_SCOPE), []
+        )
+
+    def test_selected_upstream_scope_does_not_apply_current_network_sop_guard(self):
+        result = AgentResponse.model_validate(
+            {
+                "message": "Edit the selected network.",
+                "patch": [
+                    {
+                        "action": "set_parameter",
+                        "node": {"path": "MOVE_BODY"},
+                        "parameter": "ty",
+                        "value": 2.5,
+                    }
+                ],
+            }
+        )
+        selected_scope = ProposalScope(
+            context_mode="selected_upstream",
+            root_path="/obj/geo1",
+            root_category="Sop",
+        )
+
+        self.assertEqual(validate_local_semantics(result, proposal_scope=selected_scope), [])
+
+    def test_expression_language_matches_classic_bridge_contract(self):
+        result = AgentResponse.model_validate(
+            {
+                "message": "Drive the box width.",
+                "patch": [
+                    {"action": "create_node", "id": "box", "node_type_name": "box"},
+                    {
+                        "action": "set_expression",
+                        "node": {"ref": "box"},
+                        "parameter": "sizex",
+                        "expression": 'ch("../width")',
+                    },
+                    {
+                        "action": "set_expression",
+                        "node": {"ref": "box"},
+                        "parameter": "sizey",
+                        "expression": "1 + 1",
+                        "language": "Hscript",
+                    },
+                    {
+                        "action": "set_expression",
+                        "node": {"ref": "box"},
+                        "parameter": "sizez",
+                        "expression": "2 + 2",
+                        "language": "Python",
+                    },
+                ],
+            }
+        )
+
+        self.assertIsNone(result.patch[1].language)
+        self.assertEqual(result.patch[2].language, "hscript")
+        self.assertEqual(result.patch[3].language, "python")
+        self.assertEqual(validate_local_semantics(result), [])
+
+        with self.assertRaises(ValidationError):
+            AgentResponse.model_validate(
+                {
+                    "message": "Invalid expression language.",
+                    "patch": [
+                        {"action": "create_node", "id": "box", "node_type_name": "box"},
+                        {
+                            "action": "set_expression",
+                            "node": {"ref": "box"},
+                            "parameter": "sizex",
+                            "expression": 'ch("../width")',
+                            "language": "houdini_expressions",
+                        },
+                    ],
+                }
+            )
 
     def test_forward_created_node_reference_is_reported(self):
         result = AgentResponse.model_validate(
@@ -149,7 +352,12 @@ class ModelValidationTests(unittest.TestCase):
             {
                 "message": "Build a controlled box.",
                 "patch": [
-                    {"action": "create_node", "id": "controller", "node_type_name": "null"},
+                    {
+                        "action": "create_node",
+                        "id": "controller",
+                        "name": "CONTROLLER",
+                        "node_type_name": "null",
+                    },
                     {
                         "action": "set_parameter",
                         "node": {"ref": "controller"},
@@ -170,7 +378,12 @@ class ModelValidationTests(unittest.TestCase):
             {
                 "message": "Build a controlled box.",
                 "patch": [
-                    {"action": "create_node", "id": "controller", "node_type_name": "null"},
+                    {
+                        "action": "create_node",
+                        "id": "controller",
+                        "name": "CONTROLLER",
+                        "node_type_name": "null",
+                    },
                     {
                         "action": "install_node_parameter_interface",
                         "node": {"ref": "controller"},
@@ -199,7 +412,12 @@ class ModelValidationTests(unittest.TestCase):
             {
                 "message": "Build a controlled box.",
                 "patch": [
-                    {"action": "create_node", "id": "controller", "node_type_name": "null"},
+                    {
+                        "action": "create_node",
+                        "id": "controller",
+                        "name": "CONTROLLER",
+                        "node_type_name": "null",
+                    },
                     {
                         "action": "install_node_parameter_interface",
                         "node": {"ref": "controller"},
@@ -221,6 +439,85 @@ class ModelValidationTests(unittest.TestCase):
         self.assertIn(
             "must use set_expression, not set_parameter",
             "\n".join(validate_local_semantics(result)),
+        )
+
+    def test_planned_controller_expression_uses_its_explicit_actual_name(self):
+        result = self._controller_expression_result(
+            controller_name="CONTROLLER", expression_target="CONTROLLER"
+        )
+
+        self.assertEqual(validate_local_semantics(result), [])
+
+    def test_controller_expression_rejects_missing_planned_name_before_bridge_check(self):
+        result = self._controller_expression_result(
+            controller_name=None, expression_target="CONTROLLER"
+        )
+
+        errors = "\n".join(validate_local_semantics(result))
+        self.assertIn("has no explicit create_node.name", errors)
+        self.assertIn("PATCH ids are not Houdini node names", errors)
+
+    def test_controller_expression_rejects_a_different_planned_name(self):
+        result = self._controller_expression_result(
+            controller_name="CTRL", expression_target="CONTROLLER"
+        )
+
+        self.assertIn(
+            "actual create_node.name is 'CTRL'", "\n".join(validate_local_semantics(result))
+        )
+
+    def test_controller_expression_accepts_a_consistent_nonliteral_name(self):
+        result = self._controller_expression_result(
+            controller_name="CTRL", expression_target="CTRL"
+        )
+
+        self.assertEqual(validate_local_semantics(result), [])
+
+    def test_simple_chf_and_chi_controller_paths_follow_the_same_name_contract(self):
+        for channel_function in ("chf", "chi"):
+            result = self._controller_expression_result(
+                controller_name="CTRL",
+                expression_target="CTRL",
+                channel_function=channel_function,
+            )
+
+            self.assertEqual(validate_local_semantics(result), [])
+
+    def test_patch_id_is_not_accepted_as_the_houdini_expression_path(self):
+        result = self._controller_expression_result(
+            controller_name="BOX_CONTROLS", expression_target="controller"
+        )
+
+        self.assertIn(
+            "actual create_node.name is 'BOX_CONTROLS'",
+            "\n".join(validate_local_semantics(result)),
+        )
+
+    def test_relative_expression_to_an_existing_scene_node_is_not_rejected(self):
+        result = self._controller_expression_result(
+            controller_name="CTRL", expression_target="EXISTING_CONTROLS"
+        )
+
+        self.assertEqual(validate_local_semantics(result), [])
+
+    def test_controller_null_is_wire_free_and_controls_precede_expression_use(self):
+        valid = self._controller_expression_result(
+            controller_name="CTRL", expression_target="CTRL"
+        )
+        wired = self._controller_expression_result(
+            controller_name="CTRL", expression_target="CTRL", connect_controller=True
+        )
+        late_install = self._controller_expression_result(
+            controller_name="CTRL",
+            expression_target="CTRL",
+            install_before_expression=False,
+        )
+
+        self.assertEqual(validate_local_semantics(valid), [])
+        self.assertIn("must remain wire-free", "\n".join(validate_local_semantics(wired)))
+        self.assertIn(
+            "must be installed with install_node_parameter_interface before its channel expression is used",
+            "\n".join(validate_local_semantics(late_install)),
         )
 
     def test_duplicate_create_ids_are_reported(self):

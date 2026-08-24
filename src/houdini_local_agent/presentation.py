@@ -34,6 +34,14 @@ class GenerationDisplay:
 
 
 @dataclass(frozen=True)
+class LocalModelsDisplay:
+    """A validated, local-only model inventory ready for a non-editable selector."""
+
+    models: list[str]
+    default_model: str
+
+
+@dataclass(frozen=True)
 class HoudiniCheckDisplay:
     """Classic Bridge dry-run result ready for display in the panel."""
 
@@ -105,6 +113,35 @@ def format_health_status(payload: object) -> str:
 def service_unavailable_message() -> str:
     """Return the user-facing message for a failed localhost connection."""
     return "Local Agent service is not reachable at 127.0.0.1:8765."
+
+
+def build_local_models_display(payload: object) -> LocalModelsDisplay:
+    """Validate the small ``/models`` response without importing service schemas."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Model list response must be a JSON object.")
+    models = payload.get("models")
+    default_model = payload.get("default_model")
+    if not isinstance(models, list) or not isinstance(default_model, str):
+        raise ValueError("Model list response is missing local model names.")
+    if len(models) > 64 or any(
+        not isinstance(model, str) or not model.strip() or len(model) > 256
+        for model in models
+    ):
+        raise ValueError("Model list response contains an invalid local model name.")
+    if len(set(models)) != len(models):
+        raise ValueError("Model list response contains duplicate local model names.")
+    return LocalModelsDisplay(models=list(models), default_model=default_model)
+
+
+def choose_local_model(
+    models: list[str], *, persisted_model: str | None, default_model: str
+) -> str | None:
+    """Choose only from discovered local names, in the panel's restore order."""
+    if persisted_model in models:
+        return persisted_model
+    if default_model in models:
+        return default_model
+    return models[0] if models else None
 
 
 def build_generation_display(payload: object) -> GenerationDisplay:

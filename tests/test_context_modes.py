@@ -39,6 +39,8 @@ class ContextModePanelSourceTests(unittest.TestCase):
         context_source = CONTEXT_EXPORT_PATH.read_text(encoding="utf-8")
 
         self.assertIn("context = self._capture_generation_context(context_mode)", source)
+        self.assertIn('"proposal_scope": proposal_scope', source)
+        self.assertIn('"root_category": generated_context.network_category', source)
         self.assertIn("return self._capture_current_network_context()", source)
         self.assertIn("inspect_current_network", source)
         self.assertNotIn("createNode(", context_source)
@@ -61,6 +63,11 @@ class EmptyNetworkLineageTests(unittest.TestCase):
             GeneratedPatchContext("/obj/LOCAL_AGENT"),
             original_context=request.context,
             original_context_mode="current_network",
+            original_proposal_scope={
+                "context_mode": "current_network",
+                "root_path": "/obj/LOCAL_AGENT",
+                "root_category": "Sop",
+            },
             original_request=request.request,
             original_requirements=requirements,
             original_hda_environment=environment,
@@ -71,6 +78,14 @@ class EmptyNetworkLineageTests(unittest.TestCase):
         self.assertEqual(lifecycle.generated_context.network_path, "/obj/LOCAL_AGENT")
         self.assertEqual(lifecycle.original_context, EMPTY_CURRENT_NETWORK_CONTEXT)
         self.assertEqual(lifecycle.original_context_mode, "current_network")
+        self.assertEqual(
+            lifecycle.original_proposal_scope,
+            {
+                "context_mode": "current_network",
+                "root_path": "/obj/LOCAL_AGENT",
+                "root_category": "Sop",
+            },
+        )
         self.assertTrue(lifecycle.original_requirements.create_hda)
         self.assertEqual(
             lifecycle.original_hda_environment.default_file_extension, "hdanc"

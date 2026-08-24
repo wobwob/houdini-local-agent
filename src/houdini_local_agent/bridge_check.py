@@ -29,6 +29,7 @@ class GeneratedPatchContext:
     """The current SOP network identity captured when Generate was pressed."""
 
     network_path: str
+    network_category: str = "Sop"
 
 
 @dataclass(frozen=True)
@@ -109,10 +110,16 @@ def capture_generated_patch_context(
     resolve_node: Callable[[str], Any],
 ) -> GeneratedPatchContext:
     """Capture and verify the execution root while Houdini context is current."""
-    network_path = _current_network_path(inspect_current_context())
+    context = inspect_current_context()
+    network_path = _current_network_path(context)
     if resolve_node(network_path) is None:
         raise RuntimeError("Current Houdini network is no longer available: %s." % network_path)
-    return GeneratedPatchContext(network_path=network_path)
+    network = context.get("current_network")
+    category = network.get("type_category") if isinstance(network, Mapping) else None
+    return GeneratedPatchContext(
+        network_path=network_path,
+        network_category=category if isinstance(category, str) and category else "Sop",
+    )
 
 
 def resolve_guarded_execution_root(

@@ -7,9 +7,16 @@ from pydantic import BaseModel
 from .models import AgentResponse
 
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+OLLAMA_URL = "%s/api/chat" % OLLAMA_BASE_URL
+OLLAMA_TAGS_URL = "%s/api/tags" % OLLAMA_BASE_URL
 DEFAULT_MODEL = "qwen3.5:9b"
 OLLAMA_TIMEOUT_SECONDS = 120.0
+# Keep the explicitly selected local model resident briefly across the direct
+# Generate → repair/review lineage. This is request-scoped Ollama behavior;
+# it does not start, pull, stop, or otherwise manage models.
+OLLAMA_INFERENCE_KEEP_ALIVE = "60s"
+MAX_LOCAL_MODELS = 64
 PLAN_OUTPUT_TOKEN_LIMIT = 700
 STAGE_PATCH_OUTPUT_TOKEN_LIMIT = 2200
 STAGE_PATCH_RETRY_OUTPUT_TOKEN_LIMIT = 3200
@@ -66,6 +73,70 @@ class OllamaOutputTruncatedError(OllamaRequestError):
     error_code = "ollama_output_truncated"
 
 
+def list_installed_models() -> list[str]:
+    """Return a bounded, de-duplicated list from Ollama's local tags API only."""
+    try:
+        response = httpx.get(OLLAMA_TAGS_URL, timeout=OLLAMA_TIMEOUT_SECONDS)
+        response.raise_for_status()
+    except httpx.TimeoutException as error:
+        raise OllamaTimeoutError(
+            "Ollama model discovery did not respond within %d seconds."
+            % OLLAMA_TIMEOUT_SECONDS,
+            log_detail="%s: %s" % (type(error).__name__, error),
+        ) from error
+    except httpx.ConnectError as error:
+        raise OllamaUnavailableError(
+            "Ollama is not reachable at 127.0.0.1:11434.",
+            log_detail="%s: %s" % (type(error).__name__, error),
+        ) from error
+    except httpx.HTTPStatusError as error:
+        status = error.response.status_code
+        raise OllamaHTTPError(
+            "Ollama returned HTTP %d while listing local models." % status,
+            log_detail="%s: HTTP %d" % (type(error).__name__, status),
+        ) from error
+    except httpx.RequestError as error:
+        raise OllamaUnavailableError(
+            "Ollama model discovery request to 127.0.0.1:11434 failed.",
+            log_detail="%s: %s" % (type(error).__name__, error),
+        ) from error
+
+    try:
+        payload = response.json()
+    except (ValueError, json.JSONDecodeError) as error:
+        raise OllamaInvalidResponseError(
+            "Ollama returned an invalid local model list.",
+            log_detail="%s: %s" % (type(error).__name__, error),
+        ) from error
+    return _installed_model_names(payload)
+
+
+def _installed_model_names(payload: object) -> list[str]:
+    """Extract only safe installed names from an Ollama ``/api/tags`` payload."""
+    records = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(records, list):
+        raise OllamaInvalidResponseError(
+            "Ollama returned an invalid local model list.",
+            log_detail="/api/tags response models was not a list",
+        )
+    names: list[str] = []
+    seen: set[str] = set()
+    for record in records:
+        name = record.get("name") if isinstance(record, dict) else None
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name) > 256
+            or name in seen
+        ):
+            continue
+        seen.add(name)
+        names.append(name)
+        if len(names) == MAX_LOCAL_MODELS:
+            break
+    return names
+
+
 def generate_structured_response(
     *,
     system_prompt: str,
@@ -92,6 +163,7 @@ def generate_structured_response(
         ],
         "stream": False,
         "format": schema,
+        "keep_alive": OLLAMA_INFERENCE_KEEP_ALIVE,
         "options": {
             "temperature": 0,
         },

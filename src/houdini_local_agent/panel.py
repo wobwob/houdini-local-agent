@@ -49,6 +49,8 @@ from .presentation import (
     build_generation_display,
     build_houdini_check_display,
     build_intent_review_display,
+    build_local_models_display,
+    choose_local_model,
     build_stage_generation_display,
     build_stage_split_display,
     format_service_indicator,
@@ -59,6 +61,7 @@ from .service_manager import ServiceStatus, get_local_agent_service_manager
 
 
 _REQUIREMENT_SETTINGS_PREFIX = "modeling_requirements"
+_MODEL_SETTINGS_KEY = "selected_model"
 _REQUIREMENT_SETTINGS_ORGANIZATION = "HoudiniLocalAgent"
 _REQUIREMENT_SETTINGS_APPLICATION = "ExperimentalPanel"
 _CONTROLLER_NULL_TOOLTIP = (
@@ -129,6 +132,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._followup_reply: QtNetwork.QNetworkReply | None = None
         self._repair_reply: QtNetwork.QNetworkReply | None = None
         self._review_reply: QtNetwork.QNetworkReply | None = None
+        self._models_reply: QtNetwork.QNetworkReply | None = None
         self._check_in_progress = False
         self._proposal_generation = 0
         self._staged_generation: StagedGenerationLifecycle | None = None
@@ -140,6 +144,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._service_available = False
         self._service_state = "unknown"
         self._service_owned_by_session = False
+        self._installed_models: list[str] = []
+        self._selected_model: str | None = None
         self._settings = QtCore.QSettings(
             _REQUIREMENT_SETTINGS_ORGANIZATION,
             _REQUIREMENT_SETTINGS_APPLICATION,
@@ -199,6 +205,17 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         service_layout.addWidget(self.stop_service_button)
         layout.addLayout(service_layout)
         self._set_service_indicator("unknown", "Checking Local Agent…")
+
+        model_layout = QtWidgets.QHBoxLayout()
+        model_label = QtWidgets.QLabel("Model")
+        self.model_selector = QtWidgets.QComboBox()
+        self.model_selector.setEditable(False)
+        self.model_selector.setEnabled(False)
+        self.model_selector.setPlaceholderText("No local models discovered")
+        self.model_selector.setToolTip("Local Ollama model used for new proposals.")
+        model_layout.addWidget(model_label)
+        model_layout.addWidget(self.model_selector, 1)
+        layout.addLayout(model_layout)
 
         context_group = QtWidgets.QGroupBox("Context")
         context_layout = QtWidgets.QFormLayout(context_group)
@@ -442,6 +459,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.diagnostics_toggle.toggled.connect(self._toggle_diagnostics)
         self.start_service_button.clicked.connect(self._start_service)
         self.stop_service_button.clicked.connect(self._stop_service)
+        self.model_selector.currentIndexChanged.connect(self._save_selected_model)
 
     def _toggle_diagnostics(self, expanded: bool) -> None:
         self.diagnostics_content.setVisible(expanded)
@@ -464,6 +482,16 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
     def _save_requirement_setting(self, key: str, checked: bool) -> None:
         self._settings.setValue("%s/%s" % (_REQUIREMENT_SETTINGS_PREFIX, key), checked)
 
+    def _load_selected_model(self) -> str | None:
+        value = self._settings.value(_MODEL_SETTINGS_KEY, "")
+        return value if isinstance(value, str) and value.strip() else None
+
+    def _save_selected_model(self, _index: int) -> None:
+        model = self.model_selector.currentText()
+        if model in self._installed_models:
+            self._selected_model = model
+            self._settings.setValue(_MODEL_SETTINGS_KEY, model)
+
     def _current_modeling_requirements(self) -> RequirementSelection:
         """Capture all explicit selections for the next proposal generation."""
         return RequirementSelection.from_mapping(
@@ -483,15 +511,14 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self._service_owned_by_session = owned_by_session
         self._set_service_indicator(
             "ready",
-            "Local Agent ready — %s%s" % (model, "" if owned_by_session else " (external)"),
+            "Local Agent ready%s" % (" (external)" if not owned_by_session else ""),
         )
 
     def _set_service_unavailable(self) -> None:
         self._service_manager.report_service_unavailable(service_unavailable_message())
 
     def _set_service_busy(self) -> None:
-        model = " — %s" % self._service_model if self._service_model else ""
-        self._set_service_indicator("busy", "Local Agent working%s" % model)
+        self._set_service_indicator("busy", "Local Agent working")
 
     def _restore_service_indicator(self) -> None:
         if self._service_state == "starting":
@@ -529,6 +556,10 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         self.stop_service_button.setEnabled(
             status.state == "ready" and status.owned_by_session
         )
+        if status.state == "ready":
+            self._refresh_local_models()
+        else:
+            self._clear_local_models()
         if not self._operation_in_progress():
             if status.state == "ready" and status.model:
                 self._set_service_ready(
@@ -546,6 +577,79 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 self._set_service_indicator("unavailable", status.message)
             else:
                 self._set_service_indicator("unknown", status.message)
+        self._sync_action_buttons()
+
+    def _refresh_local_models(self) -> None:
+        """Fetch the service-owned local Ollama inventory after health succeeds."""
+        if not self._service_available or self._models_reply is not None:
+            return
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/models" % LOCAL_AGENT_URL))
+        reply = self._network_manager.get(request)
+        self._models_reply = reply
+        reply.finished.connect(lambda: self._handle_local_models_reply(reply))
+
+    def _handle_local_models_reply(self, reply: QtNetwork.QNetworkReply) -> None:
+        try:
+            if reply is not self._models_reply:
+                return
+            if _http_status(reply) != 200:
+                self._clear_local_models()
+                if self._check_lifecycle.patch is None:
+                    self._set_local_validation(
+                        "Local Ollama model discovery failed. Wait for the service, then refresh its health."
+                    )
+                return
+            display = build_local_models_display(_json_reply(reply))
+            self._set_local_models(display.models, default_model=display.default_model)
+        except (ValueError, json.JSONDecodeError):
+            self._clear_local_models()
+            if self._check_lifecycle.patch is None:
+                self._set_local_validation(
+                    "Local Ollama model discovery returned an invalid response."
+                )
+        finally:
+            if self._models_reply is reply:
+                self._models_reply = None
+            reply.deleteLater()
+
+    def _set_local_models(self, models: list[str], *, default_model: str) -> None:
+        """Populate only discovered local names and restore one safe saved choice."""
+        self._installed_models = list(models)
+        persisted_model = self._load_selected_model()
+        selected_model = choose_local_model(
+            self._installed_models,
+            persisted_model=persisted_model,
+            default_model=default_model,
+        )
+        self.model_selector.blockSignals(True)
+        self.model_selector.clear()
+        self.model_selector.addItems(self._installed_models)
+        if selected_model is not None:
+            self.model_selector.setCurrentIndex(self._installed_models.index(selected_model))
+        self.model_selector.blockSignals(False)
+        self._selected_model = selected_model
+        self.model_selector.setEnabled(selected_model is not None and self._service_available)
+        if selected_model is None:
+            self.model_selector.setToolTip(
+                "No local Ollama models are installed. Install one separately, then refresh service health."
+            )
+            if self._check_lifecycle.patch is None:
+                self._set_local_validation(
+                    "No local Ollama models are installed. Install one separately with Ollama, then refresh service health."
+                )
+        else:
+            self._settings.setValue(_MODEL_SETTINGS_KEY, selected_model)
+            self.model_selector.setToolTip("Local Ollama model used for new proposals.")
+        self._sync_action_buttons()
+
+    def _clear_local_models(self) -> None:
+        self._installed_models = []
+        self._selected_model = None
+        self.model_selector.blockSignals(True)
+        self.model_selector.clear()
+        self.model_selector.blockSignals(False)
+        self.model_selector.setEnabled(False)
+        self.model_selector.setToolTip("Local Ollama model used for new proposals.")
         self._sync_action_buttons()
 
     def _start_service(self) -> None:
@@ -567,6 +671,12 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                     "Start the Local Agent service and wait for its health check before generating."
                 )
             return
+        selected_model = self._selected_model
+        if selected_model is None:
+            self._set_local_validation(
+                "No local Ollama model is selected. Install a model separately, then refresh service health."
+            )
+            return
         request_text = self.request_editor.toPlainText().strip()
         if not request_text:
             self._set_local_validation("Enter a request before generating a Local Agent PATCH.")
@@ -587,6 +697,11 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             generated_context = self._capture_generated_patch_context()
             context_mode = self._current_context_mode()
             context = self._capture_generation_context(context_mode)
+            proposal_scope = {
+                "context_mode": context_mode,
+                "root_path": generated_context.network_path,
+                "root_category": generated_context.network_category,
+            }
         except Exception as error:
             self._set_local_validation(str(error))
             self._check_lifecycle.finish_auto_preparation_failure(
@@ -600,6 +715,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 "context": context,
                 "request": request_text,
                 "requirements": requirements.to_dict(),
+                "proposal_scope": proposal_scope,
+                "model": selected_model,
             }
         ).encode("utf-8")
         request = QtNetwork.QNetworkRequest(QtCore.QUrl("%s/generate" % LOCAL_AGENT_URL))
@@ -609,7 +726,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         )
         reply = self._network_manager.post(request, payload)
         self._generate_reply = reply
-        self._set_generate_busy(True, "Generating a complete PATCH with the local Qwen model…")
+        self._set_generate_busy(True, "Generating a complete PATCH with the selected local model…")
         reply.finished.connect(
             lambda: self._handle_generate_reply(
                 reply,
@@ -619,6 +736,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 request_text,
                 requirements,
                 None,
+                proposal_scope,
+                selected_model,
                 proposal_generation,
             )
         )
@@ -1296,6 +1415,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
         original_request: str,
         original_requirements: RequirementSelection,
         original_hda_environment: HdaEnvironment | None,
+        original_proposal_scope: dict[str, str],
+        original_model: str,
         proposal_generation: int,
     ) -> None:
         try:
@@ -1330,7 +1451,9 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 generated_context,
                 original_context=original_context,
                 original_context_mode=original_context_mode,
+                original_proposal_scope=original_proposal_scope,
                 original_request=original_request,
+                original_model=original_model,
                 original_requirements=original_requirements,
                 original_hda_environment=original_hda_environment,
                 semantic_errors=display.semantic_errors,
@@ -1649,10 +1772,12 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             )
             original_request = self._check_lifecycle.original_request
             original_requirements = self._check_lifecycle.original_requirements
+            original_model = self._check_lifecycle.original_model
             patch = self._check_lifecycle.patch
             if (
                 original_request is None
                 or original_requirements is None
+                or original_model is None
                 or patch is None
             ):
                 raise RuntimeError("The executed proposal no longer has complete follow-up context.")
@@ -1664,6 +1789,7 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                 "context": context,
                 "request": original_request,
                 "requirements": original_requirements.to_dict(),
+                "model": original_model,
                 "patch": patch,
             }
         ).encode("utf-8")
@@ -1769,6 +1895,12 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             original_requirements = self._check_lifecycle.original_requirements
             if original_requirements is None:
                 raise RuntimeError("The current proposal has no requirement selections.")
+            original_model = self._check_lifecycle.original_model
+            if original_model is None:
+                raise RuntimeError("The current proposal has no frozen local model.")
+            original_proposal_scope = self._check_lifecycle.original_proposal_scope
+            if original_proposal_scope is None:
+                raise RuntimeError("The current proposal has no frozen Houdini scope.")
             original_hda_environment = self._check_lifecycle.original_hda_environment
             if original_requirements.create_hda and original_hda_environment is None:
                 raise RuntimeError(
@@ -1853,6 +1985,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                     "context": self._check_lifecycle.original_context,
                     "request": self._check_lifecycle.original_request,
                     "requirements": original_requirements.to_dict(),
+                    "model": original_model,
+                    "proposal_scope": original_proposal_scope,
                     "hda_environment": (
                         original_hda_environment.to_dict()
                         if original_hda_environment is not None
@@ -2403,6 +2537,12 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
             original_requirements = self._check_lifecycle.original_requirements
             if original_requirements is None:
                 raise RuntimeError("The current proposal has no requirement selections.")
+            original_model = self._check_lifecycle.original_model
+            if original_model is None:
+                raise RuntimeError("The current proposal has no frozen local model.")
+            original_proposal_scope = self._check_lifecycle.original_proposal_scope
+            if original_proposal_scope is None:
+                raise RuntimeError("The current proposal has no frozen Houdini scope.")
             original_hda_environment = self._check_lifecycle.original_hda_environment
             if original_requirements.create_hda and original_hda_environment is None:
                 raise RuntimeError(
@@ -2414,6 +2554,8 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
                     "context": self._check_lifecycle.original_context,
                     "request": self._check_lifecycle.original_request,
                     "requirements": original_requirements.to_dict(),
+                    "model": original_model,
+                    "proposal_scope": original_proposal_scope,
                     "hda_environment": (
                         original_hda_environment.to_dict()
                         if original_hda_environment is not None
@@ -2644,7 +2786,9 @@ class HoudiniLocalAgentPanel(QtWidgets.QWidget):
 
     def _sync_action_buttons(self) -> None:
         busy = self._action_in_progress()
-        self.generate_button.setEnabled(not busy and self._service_available)
+        self.generate_button.setEnabled(
+            not busy and self._service_available and self._selected_model is not None
+        )
         self.check_button.setEnabled(not busy and self._check_lifecycle.can_check)
         self.repair_button.setEnabled(not busy and self._check_lifecycle.can_repair)
         self.review_button.setEnabled(not busy and self._check_lifecycle.can_review)

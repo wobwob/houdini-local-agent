@@ -1,4 +1,5 @@
 import math
+import posixpath
 import re
 from typing import Annotated, Any, Literal, Optional, Union
 
@@ -37,6 +38,20 @@ class HdaEnvironment(StrictModel):
     """Trusted Houdini capability metadata captured by the panel before Generate."""
 
     default_file_extension: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_]+$")
+
+
+class ProposalScope(StrictModel):
+    """Trusted, frozen Houdini scope captured when a direct proposal begins."""
+
+    context_mode: Literal["current_network", "selected_upstream"]
+    root_path: str = Field(min_length=1)
+    root_category: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_root_path(self) -> "ProposalScope":
+        if not self.root_path.startswith("/"):
+            raise ValueError("Proposal scope root_path must be an absolute Houdini path.")
+        return self
 
 
 class ExistingNode(StrictModel):
@@ -144,7 +159,13 @@ class SetExpression(StrictModel):
     node: NodeRef
     parameter: str
     expression: str
-    language: Optional[str] = None
+    language: Literal["hscript", "python"] | None = None
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def normalize_classic_bridge_expression_language(cls, value: Any) -> Any:
+        """Mirror Classic Bridge's case-insensitive hscript/python contract."""
+        return value.lower() if isinstance(value, str) else value
 
 
 class ConnectNodes(StrictModel):
@@ -676,7 +697,17 @@ class IntentReviewResponse(StrictModel):
             raise ValueError("A failing Intent Review must include at least one issue.")
         return self
 
-def validate_local_semantics(result: AgentResponse) -> list[str]:
+OBJECT_CATEGORY_CONTAINER_TYPES = frozenset({"geo"})
+_SIMPLE_RELATIVE_CHANNEL_REFERENCE = re.compile(
+    r'''(?<![\w$])\$?(?:ch|chf|chi)\s*\(\s*(?P<quote>["'])\.\./(?P<node>[^/"']+)/(?P<parameter>[^/"']+)(?P=quote)\s*\)'''
+)
+
+
+def validate_local_semantics(
+    result: AgentResponse,
+    *,
+    proposal_scope: ProposalScope | None = None,
+) -> list[str]:
     """Validate only PATCH relationships knowable without Houdini.
 
     Installed Houdini remains authoritative for operator names, parameter names,
@@ -691,6 +722,40 @@ def validate_local_semantics(result: AgentResponse) -> list[str]:
     converted_hda_assets: dict[str, int] = {}
     declared_interface_controls: dict[str, set[str]] = {}
     installed_interface_controls: dict[str, set[str]] = {}
+
+    scoped_current_sop = (
+        proposal_scope is not None
+        and proposal_scope.context_mode == "current_network"
+        and proposal_scope.root_category.casefold() == "sop"
+    )
+    scoped_root_path = (
+        posixpath.normpath(proposal_scope.root_path)
+        if scoped_current_sop and proposal_scope is not None
+        else None
+    )
+
+    def check_frozen_sop_parent_scope(
+        parent: NodeRef | None, operation_index: int
+    ) -> None:
+        """Reject explicit existing parent paths that leave a frozen SOP root."""
+        if (
+            scoped_root_path is None
+            or not isinstance(parent, ExistingNode)
+        ):
+            return
+        resolved_parent = (
+            posixpath.normpath(parent.path)
+            if parent.path.startswith("/")
+            else posixpath.normpath(posixpath.join(scoped_root_path, parent.path))
+        )
+        if resolved_parent != scoped_root_path and not resolved_parent.startswith(
+            scoped_root_path + "/"
+        ):
+            errors.append(
+                "Operation %d: explicit parent path %r resolves outside frozen "
+                "Current Network SOP scope %r."
+                % (operation_index, parent.path, scoped_root_path)
+            )
 
     def interface_leaf_names(templates: list[NodeParameterTemplate]) -> set[str]:
         names: set[str] = set()
@@ -719,11 +784,88 @@ def validate_local_semantics(result: AgentResponse) -> list[str]:
         for operation in result.patch
         if isinstance(operation, CreateNode)
     }
+    planned_nodes_by_id = {
+        operation.id: operation
+        for operation in result.patch
+        if isinstance(operation, CreateNode)
+    }
     controller_interface_nodes = {
         node_id
         for node_id, controls in declared_interface_controls.items()
         if controls and planned_node_type_declarations.get(node_id) == "null"
     }
+
+    def has_meaningful_name(node: CreateNode) -> bool:
+        return isinstance(node.name, str) and bool(node.name.strip())
+
+    def planned_node_for_channel_target(
+        target_name: str,
+    ) -> tuple[CreateNode | None, str | None]:
+        """Find only deterministic planned-node matches for a simple channel path.
+
+        An unmatched path remains an existing-scene reference.  PATCH ids are
+        considered solely to catch the common error of using an id as a Houdini
+        node name; they are never accepted as a valid expression path.
+        """
+        for node in planned_nodes_by_id.values():
+            if node.name == target_name:
+                return node, "actual_name"
+        target_folded = target_name.casefold()
+        for node in planned_nodes_by_id.values():
+            if node.id.casefold() == target_folded:
+                return node, "symbolic_id"
+        for node in planned_nodes_by_id.values():
+            if isinstance(node.name, str) and node.name.casefold() == target_folded:
+                return node, "casefolded_actual_name"
+        return None, None
+
+    def check_channel_reference(
+        operation: SetExpression, operation_index: int
+    ) -> None:
+        """Check only simple relative references to deterministically planned nodes."""
+        for match in _SIMPLE_RELATIVE_CHANNEL_REFERENCE.finditer(operation.expression):
+            target_name = match.group("node")
+            parameter_name = match.group("parameter")
+            target_node, match_kind = planned_node_for_channel_target(target_name)
+            if target_node is None:
+                # This can legitimately reference an existing Houdini node.
+                continue
+            if not has_meaningful_name(target_node):
+                errors.append(
+                    "Operation %d: relative channel path %r targets planned node id %r, "
+                    "which has no explicit create_node.name. PATCH ids are not Houdini "
+                    "node names."
+                    % (operation_index, target_name, target_node.id)
+                )
+                continue
+            if match_kind != "actual_name":
+                errors.append(
+                    "Operation %d: relative channel path uses %r for planned node id %r, "
+                    "but its actual create_node.name is %r."
+                    % (operation_index, target_name, target_node.id, target_node.name)
+                )
+                continue
+            if (
+                target_node.id in controller_interface_nodes
+                and parameter_name in declared_interface_controls.get(target_node.id, set())
+                and parameter_name
+                not in installed_interface_controls.get(target_node.id, set())
+            ):
+                errors.append(
+                    "Operation %d: planned controller parameter %r on node %r must be "
+                    "installed with install_node_parameter_interface before its channel "
+                    "expression is used."
+                    % (operation_index, parameter_name, target_node.id)
+                )
+
+    for controller_id in controller_interface_nodes:
+        controller = planned_nodes_by_id.get(controller_id)
+        if controller is not None and not has_meaningful_name(controller):
+            errors.append(
+                "Planned Controller Null %r with custom controls must provide a meaningful "
+                "explicit create_node.name for channel paths."
+                % controller_id
+            )
 
     def check_node_ref(ref: NodeRef, operation_index: int) -> None:
         if isinstance(ref, CreatedNode):
@@ -812,6 +954,18 @@ def validate_local_semantics(result: AgentResponse) -> list[str]:
         if isinstance(operation, CreateNode):
             if operation.parent is not None:
                 check_node_ref(operation.parent, index)
+            check_frozen_sop_parent_scope(operation.parent, index)
+            if (
+                scoped_root_path is not None
+                and operation.node_type_name.casefold()
+                in OBJECT_CATEGORY_CONTAINER_TYPES
+            ):
+                errors.append(
+                    "Operation %d: cannot create Object-category container %r inside "
+                    "Current Network SOP scope %r. Create requested SOP nodes directly "
+                    "in the frozen SOP root."
+                    % (index, operation.node_type_name, scoped_root_path)
+                )
             parent_id = node_parent_id(operation.parent)
             report_if_late_node_parent(index, parent_id, "a child node was created")
             if record_id(operation.id, "node", index):
@@ -821,6 +975,7 @@ def validate_local_semantics(result: AgentResponse) -> list[str]:
         elif isinstance(operation, CreateNetworkBox):
             if operation.parent is not None:
                 check_node_ref(operation.parent, index)
+            check_frozen_sop_parent_scope(operation.parent, index)
             parent_id = node_parent_id(operation.parent)
             report_if_late_node_parent(index, parent_id, "organizational content was created")
             if operation.id is not None and record_id(operation.id, "network_box", index):
@@ -888,6 +1043,7 @@ def validate_local_semantics(result: AgentResponse) -> list[str]:
 
         elif isinstance(operation, SetExpression):
             check_node_ref(operation.node, index)
+            check_channel_reference(operation, index)
             if isinstance(operation.node, CreatedNode):
                 declared_controls = declared_interface_controls.get(operation.node.ref, set())
                 installed_controls = installed_interface_controls.get(operation.node.ref, set())
@@ -905,6 +1061,16 @@ def validate_local_semantics(result: AgentResponse) -> list[str]:
         elif isinstance(operation, ConnectNodes):
             check_node_ref(operation.source, index)
             check_node_ref(operation.target, index)
+            for endpoint, role in ((operation.source, "source"), (operation.target, "target")):
+                if (
+                    isinstance(endpoint, CreatedNode)
+                    and endpoint.ref in controller_interface_nodes
+                ):
+                    errors.append(
+                        "Operation %d: Controller Null %r must remain wire-free; it cannot "
+                        "be connect_nodes.%s."
+                        % (index, endpoint.ref, role)
+                    )
             report_if_late_internal_node_ref(index, operation.source, "internal wiring was modified")
             report_if_late_internal_node_ref(index, operation.target, "internal wiring was modified")
 

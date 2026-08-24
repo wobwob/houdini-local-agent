@@ -15,7 +15,7 @@ from houdini_local_agent.bridge_check import (
 class BridgeCheckTests(unittest.TestCase):
     def test_captures_and_guards_the_current_network(self):
         parent = object()
-        context = {"current_network": {"path": "/obj/geo1"}}
+        context = {"current_network": {"path": "/obj/geo1", "type_category": "Sop"}}
         generated_context = capture_generated_patch_context(
             inspect_current_context=lambda: context,
             resolve_node=lambda path: parent if path == "/obj/geo1" else None,
@@ -28,6 +28,7 @@ class BridgeCheckTests(unittest.TestCase):
         )
 
         self.assertIs(resolved, parent)
+        self.assertEqual(generated_context.network_category, "Sop")
 
     def test_rejects_check_in_a_different_current_network(self):
         generated_context = capture_generated_patch_context(

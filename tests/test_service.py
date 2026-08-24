@@ -37,6 +37,19 @@ class RepairServiceTests(unittest.TestCase):
         self.assertIn("install_node_parameter_interface", MODELING_REQUIREMENTS_PROMPT)
         self.assertIn("set_expression", MODELING_REQUIREMENTS_PROMPT)
 
+    def test_controller_expression_prompts_distinguish_patch_ids_from_houdini_names(self):
+        for prompt in (
+            SYSTEM_PROMPT,
+            SEMANTIC_REPAIR_SYSTEM_PROMPT,
+            REPAIR_SYSTEM_PROMPT,
+            INTENT_REPAIR_SYSTEM_PROMPT,
+        ):
+            self.assertIn("not a Houdini node name", prompt)
+            self.assertIn("create_node.name", prompt)
+            self.assertIn("wire-free", prompt)
+        self.assertIn("meaningful create_node.name", REVIEW_SYSTEM_PROMPT)
+        self.assertIn("broken controller", REVIEW_SYSTEM_PROMPT)
+
     def test_direct_bridge_repair_prompt_is_compact_and_preserves_unrelated_work(self):
         self.assertIn("Preserve every operation unrelated", REPAIR_SYSTEM_PROMPT)
         self.assertIn("Change\n  only what is necessary", REPAIR_SYSTEM_PROMPT)
@@ -90,6 +103,11 @@ class RepairServiceTests(unittest.TestCase):
             request="Insert SCALE_BODY.",
             patch=patch_to_repair,
             check_error=check_error,
+            proposal_scope={
+                "context_mode": "current_network",
+                "root_path": "/obj/geo1",
+                "root_category": "Sop",
+            },
         )
 
         with patch(
@@ -112,6 +130,7 @@ class RepairServiceTests(unittest.TestCase):
         self.assertIn("Insert SCALE_BODY.", arguments["user_prompt"])
         self.assertIn('"path": "SCALE_BODY"', arguments["user_prompt"])
         self.assertIn(check_error, arguments["user_prompt"])
+        self.assertIn("TRUSTED FROZEN PROPOSAL SCOPE", arguments["user_prompt"])
         self.assertEqual(request.feedback.source, "bridge_check")
 
     def test_direct_bridge_repair_receives_only_trusted_affected_type_metadata(self):
@@ -309,6 +328,11 @@ class RepairServiceTests(unittest.TestCase):
             request="Create an Asset HDA.",
             patch=patch_to_repair,
             feedback={"source": "local_semantic_validation", "errors": local_errors},
+            proposal_scope={
+                "context_mode": "current_network",
+                "root_path": "/obj/geo1",
+                "root_category": "Sop",
+            },
         )
 
         with patch("houdini_local_agent.service.generate_patch", return_value=repaired_result) as mocked:
@@ -323,6 +347,7 @@ class RepairServiceTests(unittest.TestCase):
         self.assertIn('"asset_box"', arguments["user_prompt"])
         for error in local_errors:
             self.assertIn(error, arguments["user_prompt"])
+        self.assertIn("TRUSTED FROZEN PROPOSAL SCOPE", arguments["user_prompt"])
 
     def test_generate_endpoint_retains_structured_patch_behavior(self):
         generated_result = AgentResponse.model_validate(
@@ -352,6 +377,67 @@ class RepairServiceTests(unittest.TestCase):
         self.assertEqual(response.semantic_errors, [])
         self.assertEqual(generate_patch.call_args.kwargs["system_prompt"], SYSTEM_PROMPT)
 
+    def test_generate_scope_guard_rejects_object_geometry_before_bridge_check(self):
+        generated_result = AgentResponse.model_validate(
+            {
+                "message": "Created a geometry container.",
+                "patch": [
+                    {"action": "create_node", "id": "geo", "node_type_name": "geo"}
+                ],
+            }
+        )
+        proposal_scope = {
+            "context_mode": "current_network",
+            "root_path": "/obj/geo1",
+            "root_category": "Sop",
+        }
+        with patch(
+            "houdini_local_agent.service.generate_patch", return_value=generated_result
+        ) as generate_patch:
+            response = generate(
+                GenerateRequest(
+                    context="Empty current SOP network",
+                    request="Create a cube.",
+                    proposal_scope=proposal_scope,
+                )
+            )
+
+        self.assertEqual(len(response.semantic_errors), 1)
+        self.assertIn("Object-category container 'geo'", response.semantic_errors[0])
+        self.assertIn("TRUSTED FROZEN PROPOSAL SCOPE", generate_patch.call_args.kwargs["user_prompt"])
+        self.assertIn('"root_path": "/obj/geo1"', generate_patch.call_args.kwargs["user_prompt"])
+
+    def test_generate_rejects_qwen14b_style_controller_path_before_bridge_check(self):
+        generated_result = AgentResponse.model_validate(
+            {
+                "message": "Build a controlled box.",
+                "patch": [
+                    {"action": "create_node", "id": "controller", "node_type_name": "null"},
+                    {"action": "create_node", "id": "box", "node_type_name": "box"},
+                    {
+                        "action": "set_expression",
+                        "node": {"ref": "box"},
+                        "parameter": "sizex",
+                        "expression": 'ch("../CONTROLLER/width")',
+                        "language": "hscript",
+                    },
+                ],
+            }
+        )
+        with patch(
+            "houdini_local_agent.service.generate_patch", return_value=generated_result
+        ):
+            response = generate(
+                GenerateRequest(
+                    context="Empty current SOP network",
+                    request="Create a controlled box.",
+                )
+            )
+
+        self.assertIn(
+            "has no explicit create_node.name", "\n".join(response.semantic_errors)
+        )
+
 
 class ReviewServiceTests(unittest.TestCase):
     def test_review_sends_exact_checked_proposal_to_qwen_and_returns_structured_result(self):
@@ -375,6 +461,11 @@ class ReviewServiceTests(unittest.TestCase):
             request="Set MOVE_BODY Translate Y parameter ty to 2.5.",
             patch=checked_patch,
             houdini_check_passed=True,
+            proposal_scope={
+                "context_mode": "current_network",
+                "root_path": "/obj/geo1",
+                "root_category": "Sop",
+            },
         )
 
         with patch(
@@ -392,6 +483,7 @@ class ReviewServiceTests(unittest.TestCase):
         self.assertIn("Set MOVE_BODY Translate Y parameter ty to 2.5.", arguments["user_prompt"])
         self.assertIn('"parameter": "ty"', arguments["user_prompt"])
         self.assertIn('"value": 2.5', arguments["user_prompt"])
+        self.assertIn("TRUSTED FROZEN PROPOSAL SCOPE", arguments["user_prompt"])
 
     def test_review_request_refuses_a_patch_that_has_not_passed_check(self):
         with self.assertRaises(ValidationError):
@@ -455,6 +547,11 @@ class IntentRepairServiceTests(unittest.TestCase):
             context="- MOVE_BODY [Sop/xform]\n  Position: 4.0, 0.0",
             request="Position SCALE_BODY below MOVE_BODY in the Network Editor.",
             patch=checked_patch,
+            proposal_scope={
+                "context_mode": "current_network",
+                "root_path": "/obj/geo1",
+                "root_category": "Sop",
+            },
             feedback={
                 "source": "intent_review",
                 "houdini_check_passed": True,
@@ -478,6 +575,7 @@ class IntentRepairServiceTests(unittest.TestCase):
         self.assertIn('"passed": false', arguments["user_prompt"])
         self.assertIn('"category": "missing_requirement"', arguments["user_prompt"])
         self.assertIn("SCALE_BODY has position null.", arguments["user_prompt"])
+        self.assertIn("TRUSTED FROZEN PROPOSAL SCOPE", arguments["user_prompt"])
 
     def test_intent_repair_refuses_a_passing_review(self):
         with self.assertRaises(ValidationError):

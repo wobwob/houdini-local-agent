@@ -196,7 +196,7 @@ class ServiceManagerSafetyTests(unittest.TestCase):
         self.assertIn('self._set_service_indicator("busy", "Starting Local Agent…")', panel_source)
         self.assertIn('self._set_service_indicator("unknown", "Local Agent stopped")', panel_source)
         self.assertIn("self._service_available = status.state == \"ready\"", panel_source)
-        self.assertIn("self.generate_button.setEnabled(not busy and self._service_available)", panel_source)
+        self.assertIn("self._service_available and self._selected_model is not None", panel_source)
         self.assertIn("self._service_manager.start_service()", panel_source)
         self.assertIn("self._service_manager.stop_service()", panel_source)
         self.assertIn("status.state == \"ready\" and status.owned_by_session", panel_source)

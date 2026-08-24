@@ -6,6 +6,7 @@ from fastapi import HTTPException
 
 from houdini_local_agent.models import AgentResponse, IntentReviewResponse
 from houdini_local_agent.ollama import (
+    OLLAMA_INFERENCE_KEEP_ALIVE,
     OllamaOutputTruncatedError,
     StructuredOutputInvalidError,
     generate_patch,
@@ -31,6 +32,23 @@ class _Response:
 
 
 class OllamaStructuredOutputTests(unittest.TestCase):
+    def test_every_structured_inference_request_uses_named_request_level_keep_alive(self):
+        with patch(
+            "houdini_local_agent.ollama.httpx.post",
+            return_value=_Response(
+                {"message": {"content": '{"message": "Done.", "patch": []}'}}
+            ),
+        ) as post:
+            generate_structured_response(
+                system_prompt="system",
+                user_prompt="user",
+                response_model=AgentResponse,
+            )
+
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["keep_alive"], OLLAMA_INFERENCE_KEEP_ALIVE)
+        self.assertEqual(payload["keep_alive"], "60s")
+
     def test_done_reason_length_is_classified_before_partial_json_validation(self):
         with patch(
             "houdini_local_agent.ollama.httpx.post",
